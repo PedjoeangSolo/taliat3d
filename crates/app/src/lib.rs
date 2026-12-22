@@ -1,0 +1,1187 @@
+//! Taliat3D app: viewport wgpu + winit + egui di atas taliat3d-core.
+//! Android via android-activity (GameActivity), desktop untuk pengembangan.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use taliat3d_core::{Brush, History, Scene, Vec3};
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::window::{Window, WindowId};
+
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+// ---------- matematika kecil (column-major, gaya wgpu) ----------
+type Mat4 = [f32; 16];
+const IDENTITY: Mat4 = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
+
+fn mul(a: Mat4, b: Mat4) -> Mat4 {
+    let mut out = [0.0; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            out[col * 4 + row] = (0..4).map(|k| a[k * 4 + row] * b[col * 4 + k]).sum();
+        }
+    }
+    out
+}
+
+fn perspective(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let f = 1.0 / (fov_y / 2.0).tan();
+    let mut m = [0.0; 16];
+    m[0] = f / aspect;
+    m[5] = f;
+    m[10] = far / (near - far);
+    m[11] = -1.0;
+    m[14] = near * far / (near - far);
+    m
+}
+
+fn look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+    let f = taliat3d_core::normalize(taliat3d_core::sub(target, eye));
+    let s = taliat3d_core::normalize(taliat3d_core::cross(f, up));
+    let u = taliat3d_core::cross(s, f);
+    [
+        s[0], u[0], -f[0], 0.0, //
+        s[1], u[1], -f[1], 0.0, //
+        s[2], u[2], -f[2], 0.0, //
+        -taliat3d_core::dot(s, eye),
+        -taliat3d_core::dot(u, eye),
+        taliat3d_core::dot(f, eye),
+        1.0,
+    ]
+}
+
+/// Matriks model objek: T * Rz * Ry * Rx * S (sama urutannya dengan core).
+fn model_matrix(obj: &taliat3d_core::Object) -> Mat4 {
+    let (sx, cx) = obj.rotation[0].sin_cos();
+    let (sy, cy) = obj.rotation[1].sin_cos();
+    let (sz, cz) = obj.rotation[2].sin_cos();
+    let rx: Mat4 = [
+        1.0, 0.0, 0.0, 0.0, 0.0, cx, sx, 0.0, 0.0, -sx, cx, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let ry: Mat4 = [
+        cy, 0.0, -sy, 0.0, 0.0, 1.0, 0.0, 0.0, sy, 0.0, cy, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let rz: Mat4 = [
+        cz, sz, 0.0, 0.0, -sz, cz, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let mut s = IDENTITY;
+    s[0] = obj.scale[0];
+    s[5] = obj.scale[1];
+    s[10] = obj.scale[2];
+    let mut t = IDENTITY;
+    t[12] = obj.position[0];
+    t[13] = obj.position[1];
+    t[14] = obj.position[2];
+    mul(t, mul(rz, mul(ry, mul(rx, s))))
+}
+
+/// Delta dunia -> lokal (kebalikan rotasi Euler XYZ + bagi scale).
+fn world_delta_to_local(obj: &taliat3d_core::Object, d: Vec3) -> Vec3 {
+    fn rot(p: Vec3, axis: usize, angle: f32) -> Vec3 {
+        let (s, c) = angle.sin_cos();
+        match axis {
+            0 => [p[0], c * p[1] - s * p[2], s * p[1] + c * p[2]],
+            1 => [c * p[0] + s * p[2], p[1], -s * p[0] + c * p[2]],
+            _ => [c * p[0] - s * p[1], s * p[0] + c * p[1], p[2]],
+        }
+    }
+    let d = rot(rot(rot(d, 2, -obj.rotation[2]), 1, -obj.rotation[1]), 0, -obj.rotation[0]);
+    [
+        d[0] / obj.scale[0].max(1e-6),
+        d[1] / obj.scale[1].max(1e-6),
+        d[2] / obj.scale[2].max(1e-6),
+    ]
+}
+
+// ---------- GPU ----------
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuVertex {
+    position: [f32; 3],
+    normal: [f32; 3],
+    color: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Uniform {
+    mvp: Mat4,
+    model: Mat4,
+    tint: [f32; 4],
+}
+
+struct ObjectBuffers {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    index_count: u32,
+    uniform: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
+struct Gfx {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    mesh_pipeline: wgpu::RenderPipeline,
+    line_pipeline: wgpu::RenderPipeline,
+    uniform_layout: wgpu::BindGroupLayout,
+    depth_view: wgpu::TextureView,
+    grid_vertices: wgpu::Buffer,
+    grid_count: u32,
+    grid_uniform: wgpu::Buffer,
+    grid_bind_group: wgpu::BindGroup,
+    objects: Vec<ObjectBuffers>,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+}
+
+const SHADER: &str = r#"
+struct Uniform { mvp: mat4x4<f32>, model: mat4x4<f32>, tint: vec4<f32> }
+@group(0) @binding(0) var<uniform> u: Uniform;
+struct VsIn { @location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec3<f32> }
+struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) normal: vec3<f32>, @location(1) color: vec3<f32> }
+@vertex fn vs_mesh(in: VsIn) -> VsOut {
+    var out: VsOut;
+    out.clip = u.mvp * vec4<f32>(in.pos, 1.0);
+    out.normal = mat3x3<f32>(u.model[0].xyz, u.model[1].xyz, u.model[2].xyz) * in.normal;
+    out.color = in.color;
+    return out;
+}
+@fragment fn fs_mesh(in: VsOut) -> @location(0) vec4<f32> {
+    let n = normalize(in.normal);
+    let light = normalize(vec3<f32>(0.5, 0.8, 0.6));
+    let diffuse = max(dot(n, light), 0.0);
+    let shade = 0.35 + 0.65 * diffuse;
+    return vec4<f32>(in.color * u.tint.rgb * shade, 1.0);
+}
+@vertex fn vs_line(in: VsIn) -> VsOut {
+    var out: VsOut;
+    out.clip = u.mvp * vec4<f32>(in.pos, 1.0);
+    out.normal = vec3<f32>(0.0, 1.0, 0.0);
+    out.color = in.color;
+    return out;
+}
+@fragment fn fs_line(in: VsOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.color, 1.0);
+}
+"#;
+
+fn make_depth(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("depth"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn make_uniform(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    use wgpu::util::DeviceExt;
+    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("uniform"),
+        contents: bytemuck::bytes_of(&Uniform {
+            mvp: IDENTITY,
+            model: IDENTITY,
+            tint: [1.0; 4],
+        }),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: buffer.as_entire_binding(),
+        }],
+    });
+    (buffer, bind_group)
+}
+
+impl Gfx {
+    fn new(event_loop: &ActiveEventLoop) -> Option<Self> {
+        let window = Arc::new(
+            event_loop
+                .create_window(Window::default_attributes().with_title("Taliat3D"))
+                .ok()?,
+        );
+        let size = window.inner_size();
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all(),
+            ..Default::default()
+        });
+        let surface = instance.create_surface(window.clone()).ok()?;
+        let adapter = pollster::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+            },
+        ))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("taliat3d"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_webgl2_defaults()
+                    .using_resolution(adapter.limits()),
+                memory_hints: wgpu::MemoryHints::default(),
+            },
+            None,
+        ))
+        .ok()?;
+
+        let caps = surface.get_capabilities(&adapter);
+        // egui mengharapkan format gamma (non-sRGB) bila tersedia.
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| !f.is_srgb())
+            .unwrap_or(caps.formats[0]);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("taliat3d"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+        let uniform_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+        let pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[&uniform_layout],
+                push_constant_ranges: &[],
+            });
+        let vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<GpuVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3],
+        };
+        let make_pipeline = |vs: &str, fs: &str, topology| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: None,
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some(vs),
+                    buffers: &[vertex_layout.clone()],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology,
+                    cull_mode: None, // dua sisi: sculpt dari dalam tetap terlihat
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let mesh_pipeline =
+            make_pipeline("vs_mesh", "fs_mesh", wgpu::PrimitiveTopology::TriangleList);
+        let line_pipeline =
+            make_pipeline("vs_line", "fs_line", wgpu::PrimitiveTopology::LineList);
+
+        // Grid lantai + sumbu XYZ.
+        let mut grid: Vec<GpuVertex> = Vec::new();
+        let mut line = |a: Vec3, b: Vec3, color: [f32; 3]| {
+            for position in [a, b] {
+                grid.push(GpuVertex {
+                    position,
+                    normal: [0.0, 1.0, 0.0],
+                    color,
+                });
+            }
+        };
+        for i in -5..=5 {
+            let c = if i == 0 { 0.45 } else { 0.25 };
+            line([i as f32, 0.0, -5.0], [i as f32, 0.0, 5.0], [c, c, c]);
+            line([-5.0, 0.0, i as f32], [5.0, 0.0, i as f32], [c, c, c]);
+        }
+        line([0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.9, 0.25, 0.25]);
+        line([0.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.3, 0.9, 0.3]);
+        line([0.0, 0.0, 0.0], [0.0, 0.0, 2.0], [0.3, 0.45, 0.95]);
+        use wgpu::util::DeviceExt;
+        let grid_vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("grid"),
+            contents: bytemuck::cast_slice(&grid),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let (grid_uniform, grid_bind_group) = make_uniform(&device, &uniform_layout);
+
+        let egui_ctx = egui::Context::default();
+        egui_ctx.set_zoom_factor(1.25); // tombol ramah jari
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            Some(device.limits().max_texture_dimension_2d as usize),
+        );
+        let egui_renderer =
+            egui_wgpu::Renderer::new(&device, format, Some(DEPTH_FORMAT), 1, false);
+
+        Some(Self {
+            depth_view: make_depth(&device, config.width, config.height),
+            window,
+            surface,
+            config,
+            device,
+            queue,
+            mesh_pipeline,
+            line_pipeline,
+            uniform_layout,
+            grid_vertices,
+            grid_count: grid.len() as u32,
+            grid_uniform,
+            grid_bind_group,
+            objects: Vec::new(),
+            egui_ctx,
+            egui_state,
+            egui_renderer,
+        })
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(&self.device, &self.config);
+        self.depth_view = make_depth(&self.device, width, height);
+    }
+
+    fn rebuild_objects(&mut self, scene: &Scene) {
+        use wgpu::util::DeviceExt;
+        const PALETTE: [[f32; 3]; 4] = [
+            [0.85, 0.55, 0.35], // tanah liat
+            [0.45, 0.65, 0.85],
+            [0.55, 0.8, 0.5],
+            [0.8, 0.6, 0.85],
+        ];
+        self.objects = scene
+            .objects
+            .iter()
+            .enumerate()
+            .map(|(i, obj)| {
+                let color = PALETTE[i % PALETTE.len()];
+                let vertices: Vec<GpuVertex> = obj
+                    .mesh
+                    .vertices
+                    .iter()
+                    .map(|v| GpuVertex {
+                        position: v.position,
+                        normal: v.normal,
+                        color,
+                    })
+                    .collect();
+                let (uniform, bind_group) = make_uniform(&self.device, &self.uniform_layout);
+                ObjectBuffers {
+                    vertices: self.device.create_buffer_init(
+                        &wgpu::util::BufferInitDescriptor {
+                            label: Some("mesh vertices"),
+                            contents: bytemuck::cast_slice(&vertices),
+                            usage: wgpu::BufferUsages::VERTEX,
+                        },
+                    ),
+                    indices: self.device.create_buffer_init(
+                        &wgpu::util::BufferInitDescriptor {
+                            label: Some("mesh indices"),
+                            contents: bytemuck::cast_slice(&obj.mesh.indices),
+                            usage: wgpu::BufferUsages::INDEX,
+                        },
+                    ),
+                    index_count: obj.mesh.indices.len() as u32,
+                    uniform,
+                    bind_group,
+                }
+            })
+            .collect();
+    }
+}
+
+// ---------- penyimpanan ----------
+#[cfg(target_os = "android")]
+static ANDROID_PATHS: std::sync::OnceLock<(Option<PathBuf>, Option<PathBuf>)> =
+    std::sync::OnceLock::new();
+
+/// Kandidat folder simpan, urutan dari yang paling mudah diakses pengguna.
+/// Download publik dicoba dulu; di Android modern itu biasanya ditolak
+/// scoped storage, lalu jatuh ke folder eksternal aplikasi (tetap terlihat
+/// di file manager: Android/data/<package>/files/Taliat3D).
+fn save_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(target_os = "android")]
+    {
+        dirs.push(PathBuf::from("/storage/emulated/0/Download/Taliat3D"));
+        if let Some((internal, external)) = ANDROID_PATHS.get() {
+            if let Some(p) = external {
+                dirs.push(p.join("Taliat3D"));
+            }
+            if let Some(p) = internal {
+                dirs.push(p.join("Taliat3D"));
+            }
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            dirs.push(PathBuf::from(home).join("Downloads/Taliat3D"));
+        }
+        dirs.push(PathBuf::from("taliat3d-files"));
+    }
+    dirs
+}
+
+fn write_file(name: &str, contents: &str) -> Result<PathBuf, String> {
+    let mut last_err = String::from("tidak ada folder tujuan");
+    for dir in save_dirs() {
+        match std::fs::create_dir_all(&dir).and_then(|()| {
+            let path = dir.join(name);
+            std::fs::write(&path, contents).map(|()| path)
+        }) {
+            Ok(path) => return Ok(path),
+            Err(e) => last_err = format!("{}: {e}", dir.display()),
+        }
+    }
+    Err(last_err)
+}
+
+fn read_file(name: &str) -> Result<(PathBuf, String), String> {
+    let mut last_err = String::from("file tidak ditemukan");
+    for dir in save_dirs() {
+        let path = dir.join(name);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => return Ok((path, text)),
+            Err(e) => last_err = format!("{}: {e}", path.display()),
+        }
+    }
+    Err(last_err)
+}
+
+// ---------- aplikasi ----------
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Object,
+    Sculpt,
+}
+
+struct App {
+    gfx: Option<Gfx>,
+    scene: Scene,
+    history: History,
+    mode: Mode,
+    brush: Brush,
+    brush_radius: f32,
+    brush_strength: f32,
+    status: String,
+    dirty: bool,
+    // kamera orbit
+    yaw: f32,
+    pitch: f32,
+    distance: f32,
+    // input
+    touches: HashMap<u64, (f32, f32)>,
+    ui_touches: std::collections::HashSet<u64>,
+    pinch_distance: Option<f32>,
+    mouse_pos: (f32, f32),
+    mouse_down: bool,
+    // stroke sculpt berjalan
+    stroke_pushed: bool,
+    grab_center: Option<Vec3>,
+    grab_prev_world: Option<Vec3>,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self {
+            gfx: None,
+            scene: Scene::new(),
+            history: History::new(),
+            mode: Mode::Sculpt,
+            brush: Brush::Draw,
+            brush_radius: 0.45,
+            brush_strength: 0.35,
+            status: "Mode Sculpt: usap sphere untuk membentuk. Dua jari = orbit/zoom.".into(),
+            dirty: true,
+            yaw: 0.6,
+            pitch: 0.45,
+            distance: 4.5,
+            touches: HashMap::new(),
+            ui_touches: Default::default(),
+            pinch_distance: None,
+            mouse_pos: (0.0, 0.0),
+            mouse_down: false,
+            stroke_pushed: false,
+            grab_center: None,
+            grab_prev_world: None,
+        }
+    }
+}
+
+impl App {
+    fn camera(&self) -> (Vec3, Vec3, Vec3, Vec3) {
+        // (eye, forward, right, up)
+        let eye = [
+            self.distance * self.pitch.cos() * self.yaw.sin(),
+            self.distance * self.pitch.sin(),
+            self.distance * self.pitch.cos() * self.yaw.cos(),
+        ];
+        let forward = taliat3d_core::normalize(taliat3d_core::sub([0.0; 3], eye));
+        let right = taliat3d_core::normalize(taliat3d_core::cross(forward, [0.0, 1.0, 0.0]));
+        let up = taliat3d_core::cross(right, forward);
+        (eye, forward, right, up)
+    }
+
+    fn ray(&self, x: f32, y: f32, width: u32, height: u32) -> (Vec3, Vec3) {
+        let (eye, forward, right, up) = self.camera();
+        let aspect = width.max(1) as f32 / height.max(1) as f32;
+        let tan = (25f32.to_radians()).tan();
+        let ndc_x = 2.0 * x / width.max(1) as f32 - 1.0;
+        let ndc_y = 1.0 - 2.0 * y / height.max(1) as f32;
+        let dir = taliat3d_core::normalize(taliat3d_core::add(
+            forward,
+            taliat3d_core::add(
+                [right[0] * ndc_x * tan * aspect, right[1] * ndc_x * tan * aspect, right[2] * ndc_x * tan * aspect],
+                [up[0] * ndc_y * tan, up[1] * ndc_y * tan, up[2] * ndc_y * tan],
+            ),
+        ));
+        (eye, dir)
+    }
+
+    fn orbit(&mut self, dx: f32, dy: f32) {
+        self.yaw -= dx * 0.008;
+        self.pitch = (self.pitch + dy * 0.008).clamp(-1.45, 1.45);
+    }
+
+    /// Satu titik stroke sculpt di posisi piksel (x, y).
+    fn sculpt_at(&mut self, x: f32, y: f32) {
+        let Some(gfx) = &self.gfx else { return };
+        let (origin, dir) = self.ray(x, y, gfx.config.width, gfx.config.height);
+        let active = self.scene.active;
+        let obj = &self.scene.objects[active];
+        let (local_origin, local_dir) =
+            taliat3d_core::inverse_transform_ray(obj, origin, dir);
+        let Some((_, hit)) = taliat3d_core::raycast(&obj.mesh, local_origin, local_dir)
+        else {
+            return;
+        };
+        if !self.stroke_pushed {
+            self.history.push(&self.scene);
+            self.stroke_pushed = true;
+        }
+        let avg_scale = (obj.scale[0] + obj.scale[1] + obj.scale[2]) / 3.0;
+        let radius = self.brush_radius / avg_scale.max(1e-6);
+        let world_hit = taliat3d_core::transform_point(obj, hit);
+        let (center, strength, grab_delta) = match self.brush {
+            Brush::Draw => (hit, self.brush_strength * 0.12, [0.0; 3]),
+            Brush::Smooth => (hit, self.brush_strength, [0.0; 3]),
+            Brush::Grab => {
+                let center = *self.grab_center.get_or_insert(hit);
+                let delta_world = match self.grab_prev_world {
+                    Some(prev) => taliat3d_core::sub(world_hit, prev),
+                    None => [0.0; 3],
+                };
+                (center, 0.0, world_delta_to_local(obj, delta_world))
+            }
+        };
+        self.grab_prev_world = Some(world_hit);
+        let brush = self.brush;
+        taliat3d_core::sculpt(
+            &mut self.scene.objects[active].mesh,
+            center,
+            radius,
+            strength,
+            brush,
+            grab_delta,
+        );
+        self.dirty = true;
+    }
+
+    fn end_stroke(&mut self) {
+        self.stroke_pushed = false;
+        self.grab_center = None;
+        self.grab_prev_world = None;
+    }
+
+    fn pointer_drag(&mut self, from: (f32, f32), to: (f32, f32)) {
+        match self.mode {
+            Mode::Object => self.orbit(to.0 - from.0, to.1 - from.1),
+            Mode::Sculpt => self.sculpt_at(to.0, to.1),
+        }
+    }
+}
+
+/// UI egui. Mengembalikan true bila scene berubah (buffer perlu dibangun ulang).
+#[allow(clippy::too_many_arguments)]
+fn ui(
+    ctx: &egui::Context,
+    scene: &mut Scene,
+    history: &mut History,
+    mode: &mut Mode,
+    brush: &mut Brush,
+    brush_radius: &mut f32,
+    brush_strength: &mut f32,
+    status: &mut String,
+) -> bool {
+    let mut changed = false;
+    egui::TopBottomPanel::top("atas").show(ctx, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(mode, Mode::Object, "Objek");
+            ui.selectable_value(mode, Mode::Sculpt, "Sculpt");
+            ui.separator();
+            if ui.button("Undo").clicked() {
+                if history.undo(scene) {
+                    changed = true;
+                    *status = "Undo.".into();
+                } else {
+                    *status = "Tidak ada yang bisa di-undo.".into();
+                }
+            }
+            if ui.button("Ekspor OBJ").clicked() {
+                *status = match write_file("taliat3d.obj", &taliat3d_core::export_obj(scene)) {
+                    Ok(p) => format!("OBJ tersimpan: {}", p.display()),
+                    Err(e) => format!("Ekspor gagal: {e}"),
+                };
+            }
+            if ui.button("Simpan").clicked() {
+                *status =
+                    match write_file("taliat3d-project.txt", &taliat3d_core::save_project(scene))
+                    {
+                        Ok(p) => format!("Proyek tersimpan: {}", p.display()),
+                        Err(e) => format!("Simpan gagal: {e}"),
+                    };
+            }
+            if ui.button("Buka").clicked() {
+                match read_file("taliat3d-project.txt") {
+                    Ok((path, text)) => match taliat3d_core::load_project(&text) {
+                        Ok(loaded) => {
+                            history.push(scene);
+                            *scene = loaded;
+                            changed = true;
+                            *status = format!("Proyek dibuka: {}", path.display());
+                        }
+                        Err(e) => *status = format!("File proyek rusak: {e}"),
+                    },
+                    Err(e) => *status = format!("Buka gagal: {e}"),
+                }
+            }
+        });
+        ui.label(&*status);
+    });
+
+    egui::TopBottomPanel::bottom("bawah").show(ctx, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("+ Sphere").clicked() {
+                history.push(scene);
+                scene.add_sphere();
+                changed = true;
+            }
+            if ui.button("+ Cube").clicked() {
+                history.push(scene);
+                scene.add_cube();
+                changed = true;
+            }
+            if ui.button("Ganti objek").clicked() {
+                scene.cycle_active();
+                changed = true;
+            }
+            if ui.button("Hapus").clicked() {
+                history.push(scene);
+                scene.delete_active();
+                changed = true;
+            }
+            let active = &scene.objects[scene.active];
+            ui.label(format!(
+                "Aktif: {} ({}/{})",
+                active.name,
+                scene.active + 1,
+                scene.objects.len()
+            ));
+        });
+
+        match mode {
+            Mode::Sculpt => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(brush, Brush::Draw, "Draw");
+                    ui.selectable_value(brush, Brush::Smooth, "Smooth");
+                    ui.selectable_value(brush, Brush::Grab, "Grab");
+                });
+                ui.add(egui::Slider::new(brush_radius, 0.05..=1.2).text("Ukuran brush"));
+                ui.add(egui::Slider::new(brush_strength, 0.02..=1.0).text("Kekuatan"));
+            }
+            Mode::Object => {
+                // Salin nilai dulu: history.push harus sebelum scene berubah.
+                let obj = &scene.objects[scene.active];
+                let (mut pos, mut rot_deg, mut scale) = (
+                    obj.position,
+                    [
+                        obj.rotation[0].to_degrees(),
+                        obj.rotation[1].to_degrees(),
+                        obj.rotation[2].to_degrees(),
+                    ],
+                    obj.scale,
+                );
+                let mut drag_started = false;
+                let mut edited = false;
+                for (label, values, range) in [
+                    ("Geser", &mut pos, -3.0..=3.0),
+                    ("Putar°", &mut rot_deg, -180.0..=180.0),
+                    ("Skala", &mut scale, 0.1..=3.0),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        for axis in ["X", "Y", "Z"] {
+                            let i = ["X", "Y", "Z"].iter().position(|a| *a == axis).unwrap();
+                            let r = ui.add(
+                                egui::Slider::new(&mut values[i], range.clone())
+                                    .text(axis)
+                                    .show_value(false),
+                            );
+                            drag_started |= r.drag_started();
+                            edited |= r.changed();
+                        }
+                    });
+                }
+                if drag_started {
+                    history.push(scene);
+                }
+                if edited {
+                    let obj = scene.active_mut();
+                    obj.position = pos;
+                    obj.rotation = [
+                        rot_deg[0].to_radians(),
+                        rot_deg[1].to_radians(),
+                        rot_deg[2].to_radians(),
+                    ];
+                    obj.scale = scale;
+                    changed = true;
+                }
+            }
+        }
+    });
+    changed
+}
+
+impl App {
+    fn render(&mut self) {
+        let App {
+            gfx,
+            scene,
+            history,
+            mode,
+            brush,
+            brush_radius,
+            brush_strength,
+            status,
+            dirty,
+            yaw,
+            pitch,
+            distance,
+            ..
+        } = self;
+        let Some(gfx) = gfx.as_mut() else { return };
+        if *dirty || gfx.objects.len() != scene.objects.len() {
+            gfx.rebuild_objects(scene);
+            *dirty = false;
+        }
+
+        let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
+        let full_output = gfx.egui_ctx.run(raw_input, |ctx| {
+            if ui(
+                ctx,
+                scene,
+                history,
+                mode,
+                brush,
+                brush_radius,
+                brush_strength,
+                status,
+            ) {
+                *dirty = true;
+            }
+        });
+        gfx.egui_state
+            .handle_platform_output(&gfx.window, full_output.platform_output);
+        if *dirty {
+            gfx.rebuild_objects(scene);
+            *dirty = false;
+        }
+        let paint_jobs = gfx
+            .egui_ctx
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [gfx.config.width, gfx.config.height],
+            pixels_per_point: full_output.pixels_per_point,
+        };
+        for (id, delta) in &full_output.textures_delta.set {
+            gfx.egui_renderer
+                .update_texture(&gfx.device, &gfx.queue, *id, delta);
+        }
+        for id in &full_output.textures_delta.free {
+            gfx.egui_renderer.free_texture(id);
+        }
+
+        let frame = match gfx.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                let (w, h) = (gfx.config.width, gfx.config.height);
+                gfx.resize(w, h);
+                return;
+            }
+            Err(_) => return,
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Uniform kamera + objek.
+        let aspect = gfx.config.width.max(1) as f32 / gfx.config.height.max(1) as f32;
+        let eye = [
+            *distance * pitch.cos() * yaw.sin(),
+            *distance * pitch.sin(),
+            *distance * pitch.cos() * yaw.cos(),
+        ];
+        let vp = mul(
+            perspective(50f32.to_radians(), aspect, 0.05, 100.0),
+            look_at(eye, [0.0; 3], [0.0, 1.0, 0.0]),
+        );
+        gfx.queue.write_buffer(
+            &gfx.grid_uniform,
+            0,
+            bytemuck::bytes_of(&Uniform {
+                mvp: vp,
+                model: IDENTITY,
+                tint: [1.0; 4],
+            }),
+        );
+        for (i, (obj, buffers)) in scene.objects.iter().zip(&gfx.objects).enumerate() {
+            let model = model_matrix(obj);
+            // Objek aktif lebih terang.
+            let tint = if i == scene.active {
+                [1.25, 1.25, 1.25, 1.0]
+            } else {
+                [0.75, 0.75, 0.75, 1.0]
+            };
+            gfx.queue.write_buffer(
+                &buffers.uniform,
+                0,
+                bytemuck::bytes_of(&Uniform {
+                    mvp: mul(vp, model),
+                    model,
+                    tint,
+                }),
+            );
+        }
+
+        let mut encoder = gfx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let mut egui_cmds = gfx.egui_renderer.update_buffers(
+            &gfx.device,
+            &gfx.queue,
+            &mut encoder,
+            &paint_jobs,
+            &screen,
+        );
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.08,
+                            g: 0.09,
+                            b: 0.11,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &gfx.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&gfx.line_pipeline);
+            pass.set_bind_group(0, &gfx.grid_bind_group, &[]);
+            pass.set_vertex_buffer(0, gfx.grid_vertices.slice(..));
+            pass.draw(0..gfx.grid_count, 0..1);
+
+            pass.set_pipeline(&gfx.mesh_pipeline);
+            for buffers in &gfx.objects {
+                pass.set_bind_group(0, &buffers.bind_group, &[]);
+                pass.set_vertex_buffer(0, buffers.vertices.slice(..));
+                pass.set_index_buffer(buffers.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..buffers.index_count, 0, 0..1);
+            }
+
+            gfx.egui_renderer
+                .render(&mut pass.forget_lifetime(), &paint_jobs, &screen);
+        }
+        egui_cmds.push(encoder.finish());
+        gfx.queue.submit(egui_cmds);
+        frame.present();
+        gfx.window.request_redraw();
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gfx.is_none() {
+            self.gfx = Gfx::new(event_loop);
+            self.dirty = true;
+            if self.gfx.is_none() {
+                self.status = "Gagal membuat permukaan grafis.".into();
+            }
+        }
+    }
+
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        // Surface Android tidak valid setelah suspend; buat ulang saat resume.
+        self.gfx = None;
+        self.touches.clear();
+        self.ui_touches.clear();
+        self.end_stroke();
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(gfx) = &mut self.gfx else { return };
+        let consumed = gfx.egui_state.on_window_event(&gfx.window, &event).consumed;
+
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                if let Some(gfx) = &mut self.gfx {
+                    gfx.resize(size.width, size.height);
+                }
+            }
+            WindowEvent::RedrawRequested => self.render(),
+            WindowEvent::Touch(touch) => {
+                let pos = (touch.location.x as f32, touch.location.y as f32);
+                match touch.phase {
+                    TouchPhase::Started => {
+                        if consumed {
+                            self.ui_touches.insert(touch.id);
+                        } else {
+                            self.touches.insert(touch.id, pos);
+                            if self.touches.len() == 1 && self.mode == Mode::Sculpt {
+                                self.sculpt_at(pos.0, pos.1);
+                            }
+                            self.pinch_distance = None;
+                        }
+                    }
+                    TouchPhase::Moved => {
+                        if self.ui_touches.contains(&touch.id) {
+                            return;
+                        }
+                        let Some(prev) = self.touches.insert(touch.id, pos) else {
+                            return;
+                        };
+                        if self.touches.len() >= 2 {
+                            // Dua jari: pinch zoom + orbit dari titik tengah.
+                            let pts: Vec<(f32, f32)> =
+                                self.touches.values().copied().collect();
+                            let d = ((pts[0].0 - pts[1].0).powi(2)
+                                + (pts[0].1 - pts[1].1).powi(2))
+                            .sqrt()
+                            .max(1.0);
+                            if let Some(old) = self.pinch_distance {
+                                self.distance =
+                                    (self.distance * old / d).clamp(1.5, 15.0);
+                            }
+                            self.pinch_distance = Some(d);
+                            self.orbit((pos.0 - prev.0) * 0.5, (pos.1 - prev.1) * 0.5);
+                            self.end_stroke();
+                        } else {
+                            self.pointer_drag(prev, pos);
+                        }
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        self.touches.remove(&touch.id);
+                        self.ui_touches.remove(&touch.id);
+                        self.pinch_distance = None;
+                        if self.touches.is_empty() {
+                            self.end_stroke();
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.mouse_down = state == ElementState::Pressed && !consumed;
+                if self.mouse_down && self.mode == Mode::Sculpt {
+                    let (x, y) = self.mouse_pos;
+                    self.sculpt_at(x, y);
+                }
+                if !self.mouse_down {
+                    self.end_stroke();
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let pos = (position.x as f32, position.y as f32);
+                if self.mouse_down {
+                    let prev = self.mouse_pos;
+                    self.pointer_drag(prev, pos);
+                }
+                self.mouse_pos = pos;
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let scroll = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                    winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 * 0.01,
+                };
+                self.distance = (self.distance * (1.0 - scroll * 0.1)).clamp(1.5, 15.0);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn run(event_loop: EventLoop<()>) {
+    let mut app = App::default();
+    let _ = event_loop.run_app(&mut app);
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn run_desktop() {
+    run(EventLoop::new().expect("gagal membuat event loop"));
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+fn android_main(app: android_activity::AndroidApp) {
+    let _ = ANDROID_PATHS.set((app.internal_data_path(), app.external_data_path()));
+    use winit::platform::android::EventLoopBuilderExtAndroid;
+    let mut builder = EventLoop::builder();
+    builder.with_android_app(app);
+    run(builder.build().expect("gagal membuat event loop"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_matrix_applies_scale_then_translation() {
+        let mut scene = Scene::new();
+        let obj = scene.active_mut();
+        obj.position = [1.0, 2.0, 3.0];
+        obj.scale = [2.0, 1.0, 1.0];
+        let m = model_matrix(&scene.objects[0]);
+        // Titik lokal (1,0,0) -> skala (2,0,0) -> translasi (3,2,3).
+        let p = [
+            m[0] + m[12],
+            m[1] + m[13],
+            m[2] + m[14],
+        ];
+        assert_eq!(p, [3.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn world_delta_to_local_inverts_rotation() {
+        let mut scene = Scene::new();
+        scene.active_mut().rotation = [0.0, std::f32::consts::FRAC_PI_2, 0.0];
+        // Rotasi Y 90°: delta lokal +X menjadi delta dunia -Z,
+        // jadi delta dunia -Z harus kembali ke lokal +X.
+        let local = world_delta_to_local(&scene.objects[0], [0.0, 0.0, -1.0]);
+        assert!((local[0] - 1.0).abs() < 1e-5, "{local:?}");
+        assert!(local[1].abs() < 1e-5 && local[2].abs() < 1e-5, "{local:?}");
+    }
+
+    #[test]
+    fn camera_ray_center_points_forward() {
+        let app = App::default();
+        let (_, dir) = app.ray(400.0, 300.0, 800, 600);
+        let (_, forward, _, _) = app.camera();
+        for i in 0..3 {
+            assert!((dir[i] - forward[i]).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn orbit_clamps_pitch() {
+        let mut app = App::default();
+        app.orbit(0.0, 10_000.0);
+        assert!(app.pitch <= 1.45);
+        app.orbit(0.0, -20_000.0);
+        assert!(app.pitch >= -1.45);
+    }
+}
