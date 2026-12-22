@@ -4,9 +4,22 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Aplikasi Taliat3D: viewport wgpu + winit + egui (placeholder Tahap 0)."
+description = "Aplikasi Taliat3D: viewport wgpu + winit + egui, dibungkus ke Android."
+
+[lib]
+name = "taliat3d_app"
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 taliat3d-core = { path = "../core" }
-# Dependensi berat (wgpu, winit, egui, glam) sengaja belum ditarik di Tahap 0
-# awal ini; ditambahkan saat viewport mulai dikerjakan.
+wgpu = "=24.0.1"
+winit = "=0.30.9"
+egui = "=0.31.1"
+egui-wgpu = "=0.31.1"
+egui-winit = "=0.31.1"
+bytemuck = { version = "=1.21.0", features = ["derive"] }
+pollster = "=0.4.0"
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "=0.30.9", features = ["android-game-activity"] }
+android-activity = { version = "=0.6.0", features = ["game-activity"] }
