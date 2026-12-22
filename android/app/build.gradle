@@ -37,3 +37,10 @@ dependencies {
     implementation "androidx.appcompat:appcompat:1.7.0"
     implementation "androidx.games:games-activity:3.0.5"
 }
+
+// games-activity menarik kotlin-stdlib-jdk7/jdk8 lama yang class-nya
+// sudah termasuk di kotlin-stdlib modern -> duplicate class saat assemble.
+configurations.configureEach {
+    exclude group: "org.jetbrains.kotlin", module: "kotlin-stdlib-jdk7"
+    exclude group: "org.jetbrains.kotlin", module: "kotlin-stdlib-jdk8"
+}
