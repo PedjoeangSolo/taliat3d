@@ -35,7 +35,7 @@ android {
 
 dependencies {
     implementation "androidx.appcompat:appcompat:1.7.0"
-    implementation "androidx.games:games-activity:3.0.5"
+    implementation "androidx.games:games-activity:2.0.2"
 }
 
 // games-activity menarik kotlin-stdlib-jdk7/jdk8 lama yang class-nya
