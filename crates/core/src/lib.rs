@@ -148,6 +148,466 @@ pub fn uv_sphere(radius: f32, segments: u32, rings: u32) -> Mesh {
     mesh
 }
 
+pub fn dot(a: Vec3, b: Vec3) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn scale_vec(v: Vec3, s: f32) -> Vec3 {
+    [v[0] * s, v[1] * s, v[2] * s]
+}
+
+/// Satu objek di scene: mesh lokal + transform dunia.
+/// `rotation` radian Euler XYZ (diterapkan X, lalu Y, lalu Z).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Object {
+    pub name: String,
+    pub mesh: Mesh,
+    pub position: Vec3,
+    pub rotation: Vec3,
+    pub scale: Vec3,
+}
+
+impl Object {
+    fn new(name: String, mesh: Mesh) -> Self {
+        Self {
+            name,
+            mesh,
+            position: [0.0; 3],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+        }
+    }
+}
+
+/// Scene: daftar objek + indeks objek aktif. Selalu minimal satu objek
+/// lewat API ini (delete_active menolak menghapus yang terakhir).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scene {
+    pub objects: Vec<Object>,
+    pub active: usize,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Scene {
+    /// Scene awal: satu sphere sculpt subdivisi bernama "Sphere".
+    pub fn new() -> Self {
+        Self {
+            objects: vec![Object::new("Sphere".into(), uv_sphere(1.0, 48, 32))],
+            active: 0,
+        }
+    }
+
+    fn unique_name(&self, base: &str) -> String {
+        if !self.objects.iter().any(|o| o.name == base) {
+            return base.into();
+        }
+        (2..)
+            .map(|n| format!("{base}{n}"))
+            .find(|name| !self.objects.iter().any(|o| &o.name == name))
+            .unwrap()
+    }
+
+    fn add(&mut self, base: &str, mesh: Mesh) {
+        let name = self.unique_name(base);
+        self.objects.push(Object::new(name, mesh));
+        self.active = self.objects.len() - 1;
+    }
+
+    pub fn add_cube(&mut self) {
+        self.add("Cube", cube(1.4));
+    }
+
+    pub fn add_sphere(&mut self) {
+        self.add("Sphere", uv_sphere(1.0, 48, 32));
+    }
+
+    /// Hapus objek aktif; objek terakhir tidak pernah dihapus.
+    pub fn delete_active(&mut self) {
+        if self.objects.len() <= 1 || self.active >= self.objects.len() {
+            return;
+        }
+        self.objects.remove(self.active);
+        if self.active >= self.objects.len() {
+            self.active = self.objects.len() - 1;
+        }
+    }
+
+    pub fn cycle_active(&mut self) {
+        if !self.objects.is_empty() {
+            self.active = (self.active + 1) % self.objects.len();
+        }
+    }
+
+    pub fn active_mut(&mut self) -> &mut Object {
+        &mut self.objects[self.active]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Brush {
+    Draw,
+    Smooth,
+    Grab,
+}
+
+/// Raycast segitiga dua sisi (Möller–Trumbore). Mengembalikan
+/// (jarak sepanjang `dir`, titik hit) terdekat; `dir` ternormalisasi
+/// berarti jarak = jarak dunia sebenarnya.
+pub fn raycast(mesh: &Mesh, origin: Vec3, dir: Vec3) -> Option<(f32, Vec3)> {
+    let mut best: Option<(f32, Vec3)> = None;
+    for tri in mesh.indices.chunks_exact(3) {
+        let p0 = mesh.vertices[tri[0] as usize].position;
+        let e1 = sub(mesh.vertices[tri[1] as usize].position, p0);
+        let e2 = sub(mesh.vertices[tri[2] as usize].position, p0);
+        let pv = cross(dir, e2);
+        let det = dot(e1, pv);
+        if det.abs() < 1e-8 {
+            continue; // ray sejajar segitiga
+        }
+        let inv_det = 1.0 / det;
+        let tv = sub(origin, p0);
+        let u = dot(tv, pv) * inv_det;
+        if !(-1e-6..=1.0 + 1e-6).contains(&u) {
+            continue;
+        }
+        let qv = cross(tv, e1);
+        let v = dot(dir, qv) * inv_det;
+        if v < -1e-6 || u + v > 1.0 + 1e-6 {
+            continue;
+        }
+        let t = dot(e2, qv) * inv_det;
+        if t > 1e-6 && best.is_none_or(|(bt, _)| t < bt) {
+            best = Some((t, add(origin, scale_vec(dir, t))));
+        }
+    }
+    best
+}
+
+/// Falloff smoothstep: 1 di pusat, 0 di tepi radius.
+fn falloff(distance: f32, radius: f32) -> f32 {
+    let t = (1.0 - distance / radius).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Sculpt di ruang lokal mesh. `center`/`radius`/`strength` satuan lokal.
+/// Draw: geser sepanjang normal (strength boleh negatif).
+/// Smooth: tarik ke rata-rata tetangga topologis, strength 0..1.
+/// Grab: geser sebesar `grab_delta`. Normal dihitung ulang di akhir.
+pub fn sculpt(
+    mesh: &mut Mesh,
+    center: Vec3,
+    radius: f32,
+    strength: f32,
+    brush: Brush,
+    grab_delta: Vec3,
+) {
+    if radius <= 0.0 {
+        return;
+    }
+    match brush {
+        Brush::Draw => {
+            for v in &mut mesh.vertices {
+                let f = falloff(length(sub(v.position, center)), radius);
+                if f > 0.0 {
+                    v.position = add(v.position, scale_vec(v.normal, strength * f));
+                }
+            }
+        }
+        Brush::Grab => {
+            for v in &mut mesh.vertices {
+                let f = falloff(length(sub(v.position, center)), radius);
+                if f > 0.0 {
+                    v.position = add(v.position, scale_vec(grab_delta, f));
+                }
+            }
+        }
+        Brush::Smooth => {
+            // Rata-rata tetangga dari indices; posisi lama di-snapshot
+            // supaya hasil tidak tergantung urutan vertex.
+            let old: Vec<Vec3> = mesh.vertices.iter().map(|v| v.position).collect();
+            let mut sums = vec![[0.0f32; 3]; old.len()];
+            let mut counts = vec![0u32; old.len()];
+            for tri in mesh.indices.chunks_exact(3) {
+                for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                    let (a, b) = (tri[a] as usize, tri[b] as usize);
+                    sums[a] = add(sums[a], old[b]);
+                    counts[a] += 1;
+                    sums[b] = add(sums[b], old[a]);
+                    counts[b] += 1;
+                }
+            }
+            let strength = strength.clamp(0.0, 1.0);
+            for (i, v) in mesh.vertices.iter_mut().enumerate() {
+                let f = falloff(length(sub(old[i], center)), radius);
+                if f > 0.0 && counts[i] > 0 {
+                    let avg = scale_vec(sums[i], 1.0 / counts[i] as f32);
+                    v.position = add(old[i], scale_vec(sub(avg, old[i]), strength * f));
+                }
+            }
+        }
+    }
+    mesh.recompute_normals();
+}
+
+fn rot_x(p: Vec3, angle: f32) -> Vec3 {
+    let (s, c) = angle.sin_cos();
+    [p[0], c * p[1] - s * p[2], s * p[1] + c * p[2]]
+}
+
+fn rot_y(p: Vec3, angle: f32) -> Vec3 {
+    let (s, c) = angle.sin_cos();
+    [c * p[0] + s * p[2], p[1], -s * p[0] + c * p[2]]
+}
+
+fn rot_z(p: Vec3, angle: f32) -> Vec3 {
+    let (s, c) = angle.sin_cos();
+    [c * p[0] - s * p[1], s * p[0] + c * p[1], p[2]]
+}
+
+/// Rotasi Euler XYZ: X diterapkan dulu, lalu Y, lalu Z.
+fn rotate(p: Vec3, rotation: Vec3) -> Vec3 {
+    rot_z(rot_y(rot_x(p, rotation[0]), rotation[1]), rotation[2])
+}
+
+/// Kebalikan `rotate`: sudut negatif, urutan sumbu terbalik.
+fn rotate_inv(p: Vec3, rotation: Vec3) -> Vec3 {
+    rot_x(rot_y(rot_z(p, -rotation[2]), -rotation[1]), -rotation[0])
+}
+
+/// Titik lokal -> dunia: scale, lalu rotasi Euler XYZ, lalu position.
+pub fn transform_point(obj: &Object, p: Vec3) -> Vec3 {
+    let scaled = [p[0] * obj.scale[0], p[1] * obj.scale[1], p[2] * obj.scale[2]];
+    add(rotate(scaled, obj.rotation), obj.position)
+}
+
+fn inv_scale_component(s: f32) -> f32 {
+    if s == 0.0 {
+        0.0
+    } else {
+        1.0 / s
+    }
+}
+
+/// Ray dunia -> ruang lokal objek (untuk raycast/sculpt di mesh lokal).
+/// `dir` hasil ternormalisasi.
+pub fn inverse_transform_ray(obj: &Object, origin: Vec3, dir: Vec3) -> (Vec3, Vec3) {
+    let inv = [
+        inv_scale_component(obj.scale[0]),
+        inv_scale_component(obj.scale[1]),
+        inv_scale_component(obj.scale[2]),
+    ];
+    let o = rotate_inv(sub(origin, obj.position), obj.rotation);
+    let d = rotate_inv(dir, obj.rotation);
+    (
+        [o[0] * inv[0], o[1] * inv[1], o[2] * inv[2]],
+        normalize([d[0] * inv[0], d[1] * inv[1], d[2] * inv[2]]),
+    )
+}
+
+/// Export Wavefront OBJ: semua objek, transform diterapkan ke v/vn.
+pub fn export_obj(scene: &Scene) -> String {
+    let mut out = String::new();
+    let mut offset = 0u32;
+    for obj in &scene.objects {
+        out.push_str(&format!("o {}\n", obj.name));
+        for v in &obj.mesh.vertices {
+            let p = transform_point(obj, v.position);
+            out.push_str(&format!("v {:.6} {:.6} {:.6}\n", p[0], p[1], p[2]));
+        }
+        for v in &obj.mesh.vertices {
+            // Normal: bagi scale (normal matrix), rotasi, normalisasi.
+            let n = [
+                v.normal[0] * inv_scale_component(obj.scale[0]),
+                v.normal[1] * inv_scale_component(obj.scale[1]),
+                v.normal[2] * inv_scale_component(obj.scale[2]),
+            ];
+            let n = normalize(rotate(n, obj.rotation));
+            out.push_str(&format!("vn {:.6} {:.6} {:.6}\n", n[0], n[1], n[2]));
+        }
+        for tri in obj.mesh.indices.chunks_exact(3) {
+            let (a, b, c) = (tri[0] + offset + 1, tri[1] + offset + 1, tri[2] + offset + 1);
+            out.push_str(&format!("f {a}//{a} {b}//{b} {c}//{c}\n"));
+        }
+        offset += obj.mesh.vertices.len() as u32;
+    }
+    out
+}
+
+// Format proyek teks sederhana. Float ditulis dengan {:?} (representasi
+// terpendek yang roundtrip persis untuk f32).
+// shortcut: nama objek tidak boleh mengandung newline.
+pub fn save_project(scene: &Scene) -> String {
+    let mut out = format!("taliat3d-project 1\nactive {}\n", scene.active);
+    for obj in &scene.objects {
+        out.push_str(&format!("object {} {}\n", obj.name.len(), obj.name));
+        for (label, v) in [
+            ("position", obj.position),
+            ("rotation", obj.rotation),
+            ("scale", obj.scale),
+        ] {
+            out.push_str(&format!("{label} {:?} {:?} {:?}\n", v[0], v[1], v[2]));
+        }
+        out.push_str(&format!("vertices {}\n", obj.mesh.vertices.len()));
+        for v in &obj.mesh.vertices {
+            let (p, n) = (v.position, v.normal);
+            out.push_str(&format!(
+                "v {:?} {:?} {:?} {:?} {:?} {:?}\n",
+                p[0], p[1], p[2], n[0], n[1], n[2]
+            ));
+        }
+        out.push_str(&format!("indices {}\n", obj.mesh.indices.len()));
+        for chunk in obj.mesh.indices.chunks(12) {
+            out.push_str("i");
+            for i in chunk {
+                out.push_str(&format!(" {i}"));
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+pub fn load_project(text: &str) -> Result<Scene, String> {
+    fn next_line<'a>(lines: &mut std::str::Lines<'a>, what: &str) -> Result<&'a str, String> {
+        lines
+            .next()
+            .ok_or_else(|| format!("file berakhir sebelum {what}"))
+    }
+    let mut lines = text.lines();
+    if next_line(&mut lines, "header")? != "taliat3d-project 1" {
+        return Err("header tidak dikenal, bukan proyek Taliat3D v1".into());
+    }
+    let parse_usize = |line: &str, label: &str| -> Result<usize, String> {
+        line.strip_prefix(label)
+            .and_then(|rest| rest.trim().parse().ok())
+            .ok_or_else(|| format!("baris {label} rusak: {line:?}"))
+    };
+    let parse_vec3 = |line: &str, label: &str| -> Result<Vec3, String> {
+        let mut it = line
+            .strip_prefix(label)
+            .ok_or_else(|| format!("baris {label} rusak: {line:?}"))?
+            .split_whitespace()
+            .map(|t| t.parse::<f32>());
+        match (it.next(), it.next(), it.next()) {
+            (Some(Ok(x)), Some(Ok(y)), Some(Ok(z))) => Ok([x, y, z]),
+            _ => Err(format!("baris {label} rusak: {line:?}")),
+        }
+    };
+
+    let active = parse_usize(next_line(&mut lines, "active")?, "active")?;
+    let mut objects = Vec::new();
+    while let Some(line) = lines.next() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        // "object <panjang byte> <nama>" — nama boleh mengandung spasi.
+        let rest = line
+            .strip_prefix("object ")
+            .ok_or_else(|| format!("baris object rusak: {line:?}"))?;
+        let (len, name) = rest
+            .split_once(' ')
+            .ok_or_else(|| format!("baris object rusak: {line:?}"))?;
+        let len: usize = len.parse().map_err(|_| format!("panjang nama rusak: {line:?}"))?;
+        if name.len() != len {
+            return Err(format!("panjang nama tidak cocok: {line:?}"));
+        }
+        let position = parse_vec3(next_line(&mut lines, "position")?, "position")?;
+        let rotation = parse_vec3(next_line(&mut lines, "rotation")?, "rotation")?;
+        let scale = parse_vec3(next_line(&mut lines, "scale")?, "scale")?;
+
+        let vertex_count = parse_usize(next_line(&mut lines, "vertices")?, "vertices")?;
+        let mut vertices = Vec::with_capacity(vertex_count);
+        for _ in 0..vertex_count {
+            let line = next_line(&mut lines, "vertex")?;
+            let nums: Result<Vec<f32>, _> = line
+                .strip_prefix("v ")
+                .ok_or_else(|| format!("baris vertex rusak: {line:?}"))?
+                .split_whitespace()
+                .map(|t| t.parse::<f32>())
+                .collect();
+            let nums = nums.map_err(|_| format!("baris vertex rusak: {line:?}"))?;
+            if nums.len() != 6 {
+                return Err(format!("baris vertex rusak: {line:?}"));
+            }
+            vertices.push(Vertex {
+                position: [nums[0], nums[1], nums[2]],
+                normal: [nums[3], nums[4], nums[5]],
+            });
+        }
+
+        let index_count = parse_usize(next_line(&mut lines, "indices")?, "indices")?;
+        let mut indices = Vec::with_capacity(index_count);
+        while indices.len() < index_count {
+            let line = next_line(&mut lines, "index")?;
+            let rest = line
+                .strip_prefix("i")
+                .ok_or_else(|| format!("baris index rusak: {line:?}"))?;
+            for token in rest.split_whitespace() {
+                indices.push(
+                    token
+                        .parse::<u32>()
+                        .map_err(|_| format!("baris index rusak: {line:?}"))?,
+                );
+            }
+        }
+        if indices.len() != index_count
+            || indices.iter().any(|&i| i as usize >= vertices.len())
+        {
+            return Err("indices tidak konsisten dengan vertices".into());
+        }
+
+        objects.push(Object {
+            name: name.to_string(),
+            mesh: Mesh { vertices, indices },
+            position,
+            rotation,
+            scale,
+        });
+    }
+    if objects.is_empty() {
+        return Err("proyek tanpa objek".into());
+    }
+    if active >= objects.len() {
+        return Err("indeks active di luar jangkauan".into());
+    }
+    Ok(Scene { objects, active })
+}
+
+/// Riwayat undo: snapshot scene sebelum perubahan, cap 30.
+#[derive(Debug, Default)]
+pub struct History {
+    snapshots: Vec<Scene>,
+}
+
+impl History {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, scene: &Scene) {
+        if self.snapshots.len() >= 30 {
+            self.snapshots.remove(0); // buang tertua
+        }
+        self.snapshots.push(scene.clone());
+    }
+
+    /// Kembalikan scene ke snapshot terakhir. False bila kosong.
+    pub fn undo(&mut self, scene: &mut Scene) -> bool {
+        match self.snapshots.pop() {
+            Some(snapshot) => {
+                *scene = snapshot;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,5 +718,173 @@ mod tests {
     #[test]
     fn normalize_zero_is_zero_not_nan() {
         assert_eq!(normalize([0.0; 3]), [0.0; 3]);
+    }
+
+    fn nearest_vertex(mesh: &Mesh, target: Vec3) -> usize {
+        mesh.vertices
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                length(sub(a.position, target))
+                    .partial_cmp(&length(sub(b.position, target)))
+                    .unwrap()
+            })
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn raycast_sphere_hit_and_miss() {
+        let m = uv_sphere(1.0, 48, 32);
+        let (t, hit) = raycast(&m, [0.0, 0.0, 5.0], [0.0, 0.0, -1.0]).expect("harus kena");
+        assert!((t - 4.0).abs() < 0.05, "t={t}");
+        assert!((hit[2] - 1.0).abs() < 0.05, "hit={hit:?}");
+        assert!(raycast(&m, [5.0, 0.0, 5.0], [0.0, 0.0, -1.0]).is_none());
+        // Dua sisi: dari dalam sphere tetap kena dinding jauh.
+        let (t, _) = raycast(&m, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0]).expect("harus kena");
+        assert!((t - 1.0).abs() < 0.05, "t={t}");
+    }
+
+    #[test]
+    fn sculpt_draw_enlarges() {
+        let mut m = uv_sphere(1.0, 48, 32);
+        let top = nearest_vertex(&m, [0.0, 0.0, 1.0]);
+        sculpt(&mut m, [0.0, 0.0, 1.0], 0.5, 0.2, Brush::Draw, [0.0; 3]);
+        assert!(length(m.vertices[top].position) > 1.15);
+        // Sisi jauh tidak berubah.
+        let bottom = nearest_vertex(&m, [0.0, 0.0, -1.0]);
+        assert!((length(m.vertices[bottom].position) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sculpt_smooth_flattens_spike() {
+        let mut m = uv_sphere(1.0, 48, 32);
+        let spike = nearest_vertex(&m, [1.0, 0.0, 0.0]);
+        m.vertices[spike].position = [2.0, 0.0, 0.0];
+        sculpt(&mut m, [2.0, 0.0, 0.0], 0.6, 1.0, Brush::Smooth, [0.0; 3]);
+        assert!(m.vertices[spike].position[0] < 1.2, "{:?}", m.vertices[spike].position);
+    }
+
+    #[test]
+    fn sculpt_grab_moves() {
+        let mut m = uv_sphere(1.0, 48, 32);
+        let top = nearest_vertex(&m, [0.0, 0.0, 1.0]);
+        sculpt(&mut m, [0.0, 0.0, 1.0], 0.5, 0.0, Brush::Grab, [0.3, 0.0, 0.0]);
+        assert!(m.vertices[top].position[0] > 0.25, "{:?}", m.vertices[top].position);
+    }
+
+    #[test]
+    fn scene_add_cycle_delete() {
+        let mut scene = Scene::new();
+        assert_eq!(scene.objects[0].name, "Sphere");
+        scene.add_sphere();
+        assert_eq!(scene.objects[1].name, "Sphere2");
+        assert_eq!(scene.active, 1);
+        scene.add_cube();
+        scene.add_cube();
+        assert_eq!(scene.objects[2].name, "Cube");
+        assert_eq!(scene.objects[3].name, "Cube2");
+        scene.cycle_active();
+        assert_eq!(scene.active, 0); // wrap
+        scene.delete_active();
+        assert_eq!(scene.objects.len(), 3);
+    }
+
+    #[test]
+    fn delete_active_keeps_last_object() {
+        let mut scene = Scene::new();
+        scene.delete_active();
+        assert_eq!(scene.objects.len(), 1);
+        scene.add_cube();
+        scene.delete_active();
+        assert_eq!(scene.objects.len(), 1);
+        assert_eq!(scene.active, 0);
+        scene.delete_active();
+        assert_eq!(scene.objects.len(), 1);
+    }
+
+    #[test]
+    fn undo_restores_and_caps() {
+        let mut scene = Scene::new();
+        let mut history = History::new();
+        assert!(!history.undo(&mut scene));
+        history.push(&scene);
+        scene.add_cube();
+        assert_eq!(scene.objects.len(), 2);
+        assert!(history.undo(&mut scene));
+        assert_eq!(scene.objects.len(), 1);
+        assert!(!history.undo(&mut scene));
+        for _ in 0..35 {
+            history.push(&scene);
+        }
+        for _ in 0..30 {
+            assert!(history.undo(&mut scene));
+        }
+        assert!(!history.undo(&mut scene));
+    }
+
+    #[test]
+    fn transform_and_inverse_ray_roundtrip() {
+        let mut scene = Scene::new();
+        let obj = scene.active_mut();
+        obj.position = [1.0, 2.0, 3.0];
+        obj.rotation = [0.3, -0.5, 0.8];
+        obj.scale = [2.0, 1.0, 0.5];
+        let obj = &scene.objects[0];
+        // Ray dunia yang menembak pusat objek dari lokal [0,0,5].
+        let origin = transform_point(obj, [0.0, 0.0, 5.0]);
+        let dir = normalize(sub(transform_point(obj, [0.0, 0.0, 0.0]), origin));
+        let (local_origin, local_dir) = inverse_transform_ray(obj, origin, dir);
+        for i in 0..3 {
+            assert!((local_origin[i] - [0.0, 0.0, 5.0][i]).abs() < 1e-4, "{local_origin:?}");
+            assert!((local_dir[i] - [0.0, 0.0, -1.0][i]).abs() < 1e-4, "{local_dir:?}");
+        }
+        assert_approx(length(local_dir), 1.0);
+    }
+
+    #[test]
+    fn export_obj_counts_and_offsets() {
+        let mut scene = Scene::new();
+        scene.add_cube();
+        let obj = export_obj(&scene);
+        let count = |prefix: &str| obj.lines().filter(|l| l.starts_with(prefix)).count();
+        let total_vertices: usize = scene.objects.iter().map(|o| o.mesh.vertices.len()).sum();
+        let total_faces: usize = scene.objects.iter().map(|o| o.mesh.triangle_count()).sum();
+        assert_eq!(count("o "), 2);
+        assert_eq!(count("v "), total_vertices);
+        assert_eq!(count("vn "), total_vertices);
+        assert_eq!(count("f "), total_faces);
+        // Indeks face terbesar = total vertex (offset objek kedua benar).
+        let max_index = obj
+            .lines()
+            .filter(|l| l.starts_with("f "))
+            .flat_map(|l| l.split_whitespace().skip(1))
+            .map(|t| t.split("//").next().unwrap().parse::<usize>().unwrap())
+            .max()
+            .unwrap();
+        assert_eq!(max_index, total_vertices);
+    }
+
+    #[test]
+    fn save_load_roundtrip() {
+        let mut scene = Scene::new();
+        scene.add_cube();
+        scene.objects[0].position = [0.1, -2.5, 3.25];
+        scene.objects[0].rotation = [0.3, -0.5, 0.8];
+        scene.objects[1].scale = [2.0, 0.5, 1.5];
+        scene.objects[1].name = "Kubus Saya".into();
+        sculpt(
+            &mut scene.objects[0].mesh,
+            [0.0, 0.0, 1.0],
+            0.5,
+            0.123456,
+            Brush::Draw,
+            [0.0; 3],
+        );
+        scene.active = 0;
+        let loaded = load_project(&save_project(&scene)).expect("roundtrip harus berhasil");
+        assert_eq!(loaded.active, scene.active);
+        assert_eq!(loaded.objects, scene.objects);
+        assert!(load_project("bukan proyek").is_err());
     }
 }
