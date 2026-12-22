@@ -1,0 +1,12 @@
+[package]
+name = "taliat3d-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Aplikasi Taliat3D: viewport wgpu + winit + egui (placeholder Tahap 0)."
+
+[dependencies]
+taliat3d-core = { path = "../core" }
+# Dependensi berat (wgpu, winit, egui, glam) sengaja belum ditarik di Tahap 0
+# awal ini; ditambahkan saat viewport mulai dikerjakan.
