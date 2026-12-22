@@ -9,6 +9,7 @@ PKG="com.pedjoeangsolo.taliat3d"
 mkdir -p "$OUT"
 
 adb install -r "$APK" | tee "$OUT/install.log"
+adb logcat -c || true
 adb shell am start -n "$PKG/.MainActivity" | tee "$OUT/launch.log"
 sleep 10
 
@@ -36,6 +37,12 @@ if [ -z "$PID2" ]; then
 fi
 
 adb logcat -d > "$OUT/logcat.txt" || true
+echo "--- log aplikasi (taliat3d) ---"
+grep -i "taliat3d" "$OUT/logcat.txt" | tail -50 || true
+echo "--- crash.log internal ---"
+adb shell run-as "$PKG" cat files/crash.log 2>/dev/null | tee "$OUT/crash-internal.log" || true
+echo "--- exit info ---"
+adb shell dumpsys activity exit-info "$PKG" 2>/dev/null | head -40 || true
 if grep -E "FATAL EXCEPTION|Fatal signal|SIGSEGV|SIGABRT" "$OUT/logcat.txt" > "$OUT/crash.txt"; then
   echo "Crash terdeteksi di logcat:"
   cat "$OUT/crash.txt"
