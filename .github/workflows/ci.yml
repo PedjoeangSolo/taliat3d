@@ -14,5 +14,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Test core
         run: cargo test -p taliat3d-core
-      # Compile aplikasi dibuktikan workflow Android (target aarch64);
-      # build host butuh library grafis sistem yang tidak ada di runner.
+      # Test app di host: logika murni (matriks/kamera), tapi binary test
+      # tetap menaut winit, jadi perlu library sistem X11/Wayland.
+      - name: Install host graphics libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+      - name: Test app (host)
+        run: cargo test -p taliat3d-app --lib
