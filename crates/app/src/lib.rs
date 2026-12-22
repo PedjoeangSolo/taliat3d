@@ -274,6 +274,17 @@ impl Gfx {
             },
         ))
         .or_else(|| {
+            // Emulator/HP lemah: coba adapter fallback (software) sebelum menyerah.
+            log("request_adapter: coba fallback adapter");
+            pollster::block_on(instance.request_adapter(
+                &wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: true,
+                },
+            ))
+        })
+        .or_else(|| {
             log("request_adapter: tidak ada adapter yang cocok");
             None
         })?;
