@@ -13,6 +13,31 @@ use winit::window::{Window, WindowId};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
+// ---------- logging ----------
+/// Log satu baris: logcat di Android, stderr di desktop. Tanpa dependensi.
+fn log(msg: &str) {
+    #[cfg(target_os = "android")]
+    {
+        use std::ffi::CString;
+        #[link(name = "log")]
+        extern "C" {
+            fn __android_log_write(prio: i32, tag: *const u8, text: *const u8) -> i32;
+        }
+        if let (Ok(tag), Ok(text)) = (CString::new("Taliat3D"), CString::new(msg)) {
+            // ANDROID_LOG_INFO = 4.
+            unsafe { __android_log_write(4, tag.as_ptr().cast(), text.as_ptr().cast()) };
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    eprintln!("[Taliat3D] {msg}");
+}
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        log(&format!("panic: {info}"));
+    }));
+}
+
 // ---------- matematika kecil (column-major, gaya wgpu) ----------
 type Mat4 = [f32; 16];
 const IDENTITY: Mat4 = [
@@ -118,7 +143,11 @@ struct Uniform {
 struct ObjectBuffers {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
+    vertex_count: u32,
     index_count: u32,
+    // Salinan indices untuk memastikan jalur cepat tidak memakai index basi
+    // (mis. proyek baru dengan jumlah sama tapi topologi beda).
+    indices_copy: Vec<u32>,
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
@@ -223,6 +252,7 @@ impl Gfx {
         let window = Arc::new(
             event_loop
                 .create_window(Window::default_attributes().with_title("Taliat3D"))
+                .map_err(|e| log(&format!("create_window gagal: {e}")))
                 .ok()?,
         );
         let size = window.inner_size();
@@ -230,14 +260,23 @@ impl Gfx {
             backends: wgpu::Backends::all(),
             ..Default::default()
         });
-        let surface = instance.create_surface(window.clone()).ok()?;
+        let surface = instance
+            .create_surface(window.clone())
+            .map_err(|e| log(&format!("create_surface gagal: {e}")))
+            .ok()?;
+        // shortcut: inisialisasi grafis sinkron di resumed (standar winit);
+        // pindah ke async/thread bila terbukti memicu ANR di HP.
         let adapter = pollster::block_on(instance.request_adapter(
             &wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: Some(&surface),
                 force_fallback_adapter: false,
             },
-        ))?;
+        ))
+        .or_else(|| {
+            log("request_adapter: tidak ada adapter yang cocok");
+            None
+        })?;
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("taliat3d"),
@@ -248,9 +287,18 @@ impl Gfx {
             },
             None,
         ))
+        .map_err(|e| log(&format!("request_device gagal: {e}")))
         .ok()?;
 
         let caps = surface.get_capabilities(&adapter);
+        if caps.formats.is_empty() || caps.alpha_modes.is_empty() {
+            log(&format!(
+                "surface caps kosong: formats={} alpha_modes={}",
+                caps.formats.len(),
+                caps.alpha_modes.len()
+            ));
+            return None;
+        }
         // egui mengharapkan format gamma (non-sRGB) bila tersedia.
         let format = caps
             .formats
@@ -420,6 +468,31 @@ impl Gfx {
             [0.55, 0.8, 0.5],
             [0.8, 0.6, 0.85],
         ];
+        // Jalur cepat sculpt/transform: jumlah objek & vertex/index tidak
+        // berubah, cukup tulis ulang isi buffer vertex (tanpa alokasi baru).
+        if self.objects.len() == scene.objects.len()
+            && self.objects.iter().zip(&scene.objects).all(|(b, o)| {
+                b.vertex_count as usize == o.mesh.vertices.len()
+                    && b.indices_copy == o.mesh.indices
+            })
+        {
+            for (i, (buffers, obj)) in self.objects.iter().zip(&scene.objects).enumerate() {
+                let color = PALETTE[i % PALETTE.len()];
+                let vertices: Vec<GpuVertex> = obj
+                    .mesh
+                    .vertices
+                    .iter()
+                    .map(|v| GpuVertex {
+                        position: v.position,
+                        normal: v.normal,
+                        color,
+                    })
+                    .collect();
+                self.queue
+                    .write_buffer(&buffers.vertices, 0, bytemuck::cast_slice(&vertices));
+            }
+            return;
+        }
         self.objects = scene
             .objects
             .iter()
@@ -442,7 +515,7 @@ impl Gfx {
                         &wgpu::util::BufferInitDescriptor {
                             label: Some("mesh vertices"),
                             contents: bytemuck::cast_slice(&vertices),
-                            usage: wgpu::BufferUsages::VERTEX,
+                            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                         },
                     ),
                     indices: self.device.create_buffer_init(
@@ -452,7 +525,9 @@ impl Gfx {
                             usage: wgpu::BufferUsages::INDEX,
                         },
                     ),
+                    vertex_count: obj.mesh.vertices.len() as u32,
                     index_count: obj.mesh.indices.len() as u32,
+                    indices_copy: obj.mesh.indices.clone(),
                     uniform,
                     bind_group,
                 }
@@ -509,15 +584,69 @@ fn write_file(name: &str, contents: &str) -> Result<PathBuf, String> {
 }
 
 fn read_file(name: &str) -> Result<(PathBuf, String), String> {
+    // Pilih salinan yang paling baru ditulis: folder pertama di daftar
+    // belum tentu yang terakhir berhasil ditulis (izin bisa berubah).
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = save_dirs()
+        .into_iter()
+        .map(|dir| dir.join(name))
+        .filter_map(|path| {
+            let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+            Some((modified, path))
+        })
+        .collect();
+    candidates.sort_by_key(|(modified, _)| *modified);
     let mut last_err = String::from("file tidak ditemukan");
-    for dir in save_dirs() {
-        let path = dir.join(name);
+    for (_, path) in candidates.into_iter().rev() {
         match std::fs::read_to_string(&path) {
             Ok(text) => return Ok((path, text)),
             Err(e) => last_err = format!("{}: {e}", path.display()),
         }
     }
     Err(last_err)
+}
+
+/// Draft autosave: file terpisah di penyimpanan internal aplikasi, tidak
+/// pernah menimpa file proyek pilihan pengguna.
+fn draft_path() -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        ANDROID_PATHS
+            .get()
+            .and_then(|(internal, _)| internal.clone())
+            .map(|p| p.join("Taliat3D").join("draft.txt"))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Some(PathBuf::from("taliat3d-files").join("draft.txt"))
+    }
+}
+
+fn save_draft(scene: &Scene) {
+    let Some(path) = draft_path() else { return };
+    let Some(dir) = path.parent() else { return };
+    // Tulis ke file sementara lalu rename: draft lama utuh bila mati di tengah.
+    let tmp = path.with_extension("tmp");
+    let result = std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(&tmp, taliat3d_core::save_project(scene)))
+        .and_then(|()| std::fs::rename(&tmp, &path));
+    if let Err(e) = result {
+        log(&format!("autosave draft gagal: {e}"));
+    }
+}
+
+fn load_draft() -> Option<Scene> {
+    let path = draft_path()?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    match taliat3d_core::load_project(&text) {
+        Ok(scene) => {
+            log(&format!("draft dimuat: {}", path.display()));
+            Some(scene)
+        }
+        Err(e) => {
+            log(&format!("draft rusak, diabaikan: {e}"));
+            None
+        }
+    }
 }
 
 // ---------- aplikasi ----------
@@ -551,6 +680,12 @@ struct App {
     stroke_pushed: bool,
     grab_center: Option<Vec3>,
     grab_prev_world: Option<Vec3>,
+    // gestur dua jari pernah aktif: sculpt ditahan sampai semua jari lepas,
+    // supaya transisi 1->2->1 jari tidak memecah undo / melompat.
+    multitouch: bool,
+    // autosave draft: tertunda + throttle agar slider tidak menulis tiap frame
+    autosave_pending: bool,
+    last_autosave: Option<std::time::Instant>,
 }
 
 impl Default for App {
@@ -576,6 +711,9 @@ impl Default for App {
             stroke_pushed: false,
             grab_center: None,
             grab_prev_world: None,
+            multitouch: false,
+            autosave_pending: false,
+            last_autosave: None,
         }
     }
 }
@@ -660,9 +798,30 @@ impl App {
     }
 
     fn end_stroke(&mut self) {
+        if self.stroke_pushed {
+            self.autosave_pending = true;
+            self.flush_autosave(true);
+        }
         self.stroke_pushed = false;
         self.grab_center = None;
         self.grab_prev_world = None;
+    }
+
+    /// Simpan draft bila tertunda. `force` melewati throttle 3 detik
+    /// (stroke selesai / suspend); perubahan UI memakai throttle.
+    fn flush_autosave(&mut self, force: bool) {
+        if !self.autosave_pending {
+            return;
+        }
+        let throttled = self
+            .last_autosave
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3));
+        if throttled && !force {
+            return;
+        }
+        save_draft(&self.scene);
+        self.autosave_pending = false;
+        self.last_autosave = Some(std::time::Instant::now());
     }
 
     fn pointer_drag(&mut self, from: (f32, f32), to: (f32, f32)) {
@@ -839,6 +998,8 @@ impl App {
             yaw,
             pitch,
             distance,
+            autosave_pending,
+            last_autosave,
             ..
         } = self;
         let Some(gfx) = gfx.as_mut() else { return };
@@ -860,8 +1021,18 @@ impl App {
                 status,
             ) {
                 *dirty = true;
+                *autosave_pending = true;
             }
         });
+        // Autosave perubahan UI/transform, maksimal sekali per 3 detik.
+        if *autosave_pending
+            && last_autosave
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(3))
+        {
+            save_draft(scene);
+            *autosave_pending = false;
+            *last_autosave = Some(std::time::Instant::now());
+        }
         gfx.egui_state
             .handle_platform_output(&gfx.window, full_output.platform_output);
         if *dirty {
@@ -1007,11 +1178,16 @@ impl ApplicationHandler for App {
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        // Simpan draft sebelum surface dibuang: scene selamat dari recreate.
+        self.end_stroke();
+        self.autosave_pending = true;
+        self.flush_autosave(true);
         // Surface Android tidak valid setelah suspend; buat ulang saat resume.
         self.gfx = None;
         self.touches.clear();
         self.ui_touches.clear();
-        self.end_stroke();
+        self.multitouch = false;
+        self.pinch_distance = None;
     }
 
     fn window_event(
@@ -1039,7 +1215,12 @@ impl ApplicationHandler for App {
                             self.ui_touches.insert(touch.id);
                         } else {
                             self.touches.insert(touch.id, pos);
-                            if self.touches.len() == 1 && self.mode == Mode::Sculpt {
+                            if self.touches.len() >= 2 {
+                                // Jari kedua turun: akhiri stroke sekali,
+                                // lalu tahan sculpt sampai semua jari lepas.
+                                self.multitouch = true;
+                                self.end_stroke();
+                            } else if !self.multitouch && self.mode == Mode::Sculpt {
                                 self.sculpt_at(pos.0, pos.1);
                             }
                             self.pinch_distance = None;
@@ -1066,7 +1247,10 @@ impl ApplicationHandler for App {
                             }
                             self.pinch_distance = Some(d);
                             self.orbit((pos.0 - prev.0) * 0.5, (pos.1 - prev.1) * 0.5);
-                            self.end_stroke();
+                        } else if self.multitouch {
+                            // Sisa satu jari setelah pinch: orbit saja, jangan
+                            // sculpt melompat ke posisi jari yang tersisa.
+                            self.orbit(pos.0 - prev.0, pos.1 - prev.1);
                         } else {
                             self.pointer_drag(prev, pos);
                         }
@@ -1076,6 +1260,7 @@ impl ApplicationHandler for App {
                         self.ui_touches.remove(&touch.id);
                         self.pinch_distance = None;
                         if self.touches.is_empty() {
+                            self.multitouch = false;
                             self.end_stroke();
                         }
                     }
@@ -1116,7 +1301,13 @@ impl ApplicationHandler for App {
 }
 
 fn run(event_loop: EventLoop<()>) {
+    install_panic_hook();
+    log("Taliat3D mulai");
     let mut app = App::default();
+    if let Some(scene) = load_draft() {
+        app.scene = scene;
+        app.status = "Draft terakhir dimuat. Simpan untuk menjadikannya file proyek.".into();
+    }
     let _ = event_loop.run_app(&mut app);
 }
 
