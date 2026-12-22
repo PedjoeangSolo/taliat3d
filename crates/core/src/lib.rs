@@ -472,6 +472,13 @@ pub fn save_project(scene: &Scene) -> String {
     out
 }
 
+// Batas wajar file proyek: jauh di atas kebutuhan sculpt HP (sphere awal
+// ~1,6 ribu vertex), tapi menolak alokasi raksasa dari file rusak/jahat.
+const MAX_OBJECTS: usize = 256;
+const MAX_VERTICES_PER_OBJECT: usize = 1_000_000;
+const MAX_INDICES_PER_OBJECT: usize = 3_000_000;
+const MAX_NAME_BYTES: usize = 256;
+
 pub fn load_project(text: &str) -> Result<Scene, String> {
     fn next_line<'a>(lines: &mut std::str::Lines<'a>, what: &str) -> Result<&'a str, String> {
         lines
@@ -494,7 +501,11 @@ pub fn load_project(text: &str) -> Result<Scene, String> {
             .split_whitespace()
             .map(|t| t.parse::<f32>());
         match (it.next(), it.next(), it.next()) {
-            (Some(Ok(x)), Some(Ok(y)), Some(Ok(z))) => Ok([x, y, z]),
+            (Some(Ok(x)), Some(Ok(y)), Some(Ok(z)))
+                if x.is_finite() && y.is_finite() && z.is_finite() =>
+            {
+                Ok([x, y, z])
+            }
             _ => Err(format!("baris {label} rusak: {line:?}")),
         }
     };
@@ -513,14 +524,20 @@ pub fn load_project(text: &str) -> Result<Scene, String> {
             .split_once(' ')
             .ok_or_else(|| format!("baris object rusak: {line:?}"))?;
         let len: usize = len.parse().map_err(|_| format!("panjang nama rusak: {line:?}"))?;
-        if name.len() != len {
+        if name.len() != len || len > MAX_NAME_BYTES {
             return Err(format!("panjang nama tidak cocok: {line:?}"));
+        }
+        if objects.len() >= MAX_OBJECTS {
+            return Err(format!("objek melebihi batas {MAX_OBJECTS}"));
         }
         let position = parse_vec3(next_line(&mut lines, "position")?, "position")?;
         let rotation = parse_vec3(next_line(&mut lines, "rotation")?, "rotation")?;
         let scale = parse_vec3(next_line(&mut lines, "scale")?, "scale")?;
 
         let vertex_count = parse_usize(next_line(&mut lines, "vertices")?, "vertices")?;
+        if vertex_count > MAX_VERTICES_PER_OBJECT {
+            return Err(format!("vertex melebihi batas {MAX_VERTICES_PER_OBJECT}"));
+        }
         let mut vertices = Vec::with_capacity(vertex_count);
         for _ in 0..vertex_count {
             let line = next_line(&mut lines, "vertex")?;
@@ -531,7 +548,7 @@ pub fn load_project(text: &str) -> Result<Scene, String> {
                 .map(|t| t.parse::<f32>())
                 .collect();
             let nums = nums.map_err(|_| format!("baris vertex rusak: {line:?}"))?;
-            if nums.len() != 6 {
+            if nums.len() != 6 || nums.iter().any(|n| !n.is_finite()) {
                 return Err(format!("baris vertex rusak: {line:?}"));
             }
             vertices.push(Vertex {
@@ -541,6 +558,9 @@ pub fn load_project(text: &str) -> Result<Scene, String> {
         }
 
         let index_count = parse_usize(next_line(&mut lines, "indices")?, "indices")?;
+        if index_count > MAX_INDICES_PER_OBJECT {
+            return Err(format!("index melebihi batas {MAX_INDICES_PER_OBJECT}"));
+        }
         let mut indices = Vec::with_capacity(index_count);
         while indices.len() < index_count {
             let line = next_line(&mut lines, "index")?;
@@ -548,6 +568,9 @@ pub fn load_project(text: &str) -> Result<Scene, String> {
                 .strip_prefix("i")
                 .ok_or_else(|| format!("baris index rusak: {line:?}"))?;
             for token in rest.split_whitespace() {
+                if indices.len() >= index_count {
+                    return Err("indices tidak konsisten dengan vertices".into());
+                }
                 indices.push(
                     token
                         .parse::<u32>()
@@ -886,5 +909,53 @@ mod tests {
         assert_eq!(loaded.active, scene.active);
         assert_eq!(loaded.objects, scene.objects);
         assert!(load_project("bukan proyek").is_err());
+    }
+
+    #[test]
+    fn load_project_rejects_oversized_counts() {
+        // Hitungan raksasa ditolak sebelum alokasi, tanpa perlu file besar.
+        let head = "taliat3d-project 1\nactive 0\nobject 4 Cube\n\
+                    position 0 0 0\nrotation 0 0 0\nscale 1 1 1\n";
+        let err = load_project(&format!("{head}vertices {}\n", MAX_VERTICES_PER_OBJECT + 1))
+            .unwrap_err();
+        assert!(err.contains("vertex"), "{err}");
+        let err = load_project(&format!(
+            "{head}vertices 0\nindices {}\n",
+            MAX_INDICES_PER_OBJECT + 1
+        ))
+        .unwrap_err();
+        assert!(err.contains("index"), "{err}");
+        // Objek ke-257 ditolak (objek kosong yang valid, diulang).
+        let obj = "object 1 A\nposition 0 0 0\nrotation 0 0 0\nscale 1 1 1\n\
+                   vertices 0\nindices 0\n";
+        let many = format!(
+            "taliat3d-project 1\nactive 0\n{}",
+            obj.repeat(MAX_OBJECTS + 1)
+        );
+        assert!(load_project(&many).unwrap_err().contains("objek"));
+    }
+
+    #[test]
+    fn load_project_rejects_non_finite_floats() {
+        let scene = Scene::new();
+        let saved = save_project(&scene);
+        for bad in ["NaN", "inf", "-inf"] {
+            // Di transform maupun di vertex.
+            let in_transform = saved.replacen("position 0.0 0.0 0.0", &format!("position {bad} 0.0 0.0"), 1);
+            assert!(load_project(&in_transform).is_err(), "position {bad}");
+            let in_vertex = saved.replacen("\nv ", &format!("\nv {bad} "), 1);
+            // Baris vertex kini 7 angka atau NaN di posisi pertama: dua-duanya ditolak.
+            assert!(load_project(&in_vertex).is_err(), "vertex {bad}");
+            let vertex_only = {
+                // Ganti angka pertama baris vertex pertama dengan nilai buruk.
+                let mut lines: Vec<String> = saved.lines().map(str::to_string).collect();
+                let i = lines.iter().position(|l| l.starts_with("v ")).unwrap();
+                let mut parts: Vec<&str> = lines[i].split_whitespace().collect();
+                parts[1] = bad;
+                lines[i] = parts.join(" ");
+                lines.join("\n")
+            };
+            assert!(load_project(&vertex_only).is_err(), "vertex saja {bad}");
+        }
     }
 }
