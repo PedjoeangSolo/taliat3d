@@ -6,3 +6,6 @@
 local.properties
 *.apk
 *.aab
+android/app/build/
+android/app/src/main/jniLibs/*/*.so
+emulator-artifacts/
