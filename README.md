@@ -7,9 +7,9 @@ Aplikasi Android modeling + sculpting 3D di HP, full Rust — singkatan dari
 kelas Helio G99. Hasil kerja bisa diekspor (OBJ/STL/glTF) dan dilanjutkan di
 Blender desktop.
 
-Status: **v0.5 — UI dipoles untuk layar HP (inset status/gesture bar,
-panel ringkas, grid brush), brush Pinch + Clay, primitive Torus,
-ekspor glTF**. v0.1 dan v0.2
+Status: **v0.6 — Remesh sederhana, Mask sculpt, brush Snake Hook,
+penanda sumbu gizmo aktif + ring putar, Gabung objek**. MCP server
+ditunda atas keputusan pemilik sampai aplikasi 100% siap pakai. v0.1 dan v0.2
 sudah dites normal di Tecno Pova 7 4G
 (Android 16); APK arm64 dibangun dan diverifikasi di GitHub Actions,
 termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
@@ -30,7 +30,11 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
   Grab (menarik), Inflate (mengembang sepanjang normal),
   Flatten (meratakan ke bidang singgung), Crease (lekukan tajam),
   Pinch (menarik ke pusat stroke, mempertajam tepi),
-  Clay (membangun lapisan rata berbatas tinggi).
+  Clay (membangun lapisan rata berbatas tinggi),
+  Snake Hook (menarik permukaan mengikuti stroke seperti tentakel).
+  **Mask**: nyalakan toggle Mask lalu usap untuk menandai area
+  terlindungi (tampil lebih gelap, tidak diubah brush apa pun);
+  **Hapus Mask** membersihkannya. Mask tersimpan di file proyek.
   Atur ukuran & kekuatan brush dengan slider bawah. **Symmetry X**:
   stroke dicerminkan terhadap bidang X objek, untuk bentuk simetris
   kiri-kanan.
@@ -38,7 +42,9 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
 - **Mode Objek**: satu jari orbit; seret panah gizmo X/Y/Z (merah/hijau/
   biru) di pusat objek aktif untuk geser/putar/skala sepanjang sumbu
   (tombol Geser/Putar/Skala di panel bawah); slider bawah tetap ada
-  sebagai cadangan.
+  sebagai cadangan. Sumbu yang terakhir disentuh ditandai garis putih
+  + label X/Y/Z; di mode Putar tampil ring lingkaran tiap sumbu
+  (visual saja, yang diseret tetap panahnya).
 - **+ Sphere / + Cube / + Cyl / + Cone / + Plane / + Torus**, **Ganti**,
   **Hapus** di panel bawah. Objek aktif tampil lebih terang.
 - **Daftar objek** di panel bawah: tap nama objek untuk menjadikannya aktif.
@@ -49,6 +55,13 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
 - **Warna**: swatch preset sekali tap, atau warna bebas lewat color
   picker **Bebas** di baris yang sama, untuk objek aktif; tersimpan di
   file proyek dan ikut ekspor OBJ (komentar `taliat3d-color` + `usemtl`).
+- **Remesh** di panel bawah: subdivisi sekali (bila masih di bawah
+  batas 250.000 vertex) lalu penghalusan Taubin terbatas supaya
+  topologi lebih rata untuk sculpt berikutnya; area termask dan tepi
+  terbuka tidak digerakkan. Ini bukan voxel remesh: tidak menutup
+  lubang dan tidak menyatukan permukaan yang bersinggungan.
+  **Gabung**: menyatukan semua objek jadi satu mesh (transform
+  diterapkan, nama/warna objek aktif). Keduanya bisa di-undo.
 - **Subdivide** di panel bawah: membagi tiap segitiga objek aktif jadi 4
   (titik tengah bersama, tanpa retak) supaya sculpt lebih halus;
   ditolak dengan pesan bila hasilnya melebihi 250.000 vertex.
@@ -70,13 +83,14 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
   jatuh ke `Android/data/com.pedjoeangsolo.taliat3d/files/Taliat3D`.
   Path persisnya selalu ditampilkan di panel atas setelah berhasil/gagal.
 
-## Batasan v0.5
+## Batasan v0.6
 
-- Primitive sphere/cube/cylinder/cone/plane/torus; subdivisi manual per objek
-  (belum remesh otomatis), sculpt tetap kasar sebelum di-subdivide.
-- Gizmo sentuh sederhana: panah sumbu saja, tanpa ring putar/kubus skala
-  dan tanpa penanda sumbu terpilih; sumbu yang menghadap kamera sulit
-  diseret, orbit sedikit dulu.
+- Primitive sphere/cube/cylinder/cone/plane/torus; remesh masih
+  sederhana (subdivisi + penghalusan, bukan voxel/adaptif), sculpt
+  tetap kasar sebelum di-subdivide/remesh.
+- Gizmo sentuh: panah sumbu + penanda sumbu aktif + ring putar visual,
+  belum kubus skala dan ring belum bisa diseret langsung; sumbu yang
+  menghadap kamera sulit diseret, orbit sedikit dulu.
 - Warna material polos (preset + color picker); belum tekstur/UV,
   edit mode, rigging, animasi, render realistis.
 - Symmetry sculpt baru sumbu X; mirror per objek aktif saja.
@@ -95,10 +109,11 @@ dan brush. Clean-room: tidak ada kode, aset, atau ikon mereka yang disalin.
 
 - `crates/core` (`taliat3d-core`) — mesh, primitive (sphere, cube,
   cylinder, cone, plane, torus), subdivisi, scene/objek + warna,
-  duplikat, mirror, raycast,
-  brush sculpt (Draw/Smooth/Grab/Inflate/Flatten/Crease/Pinch/Clay)
-  + Symmetry X, undo, ekspor OBJ/STL/glTF, impor OBJ,
-  simpan/buka proyek (file lama tanpa warna tetap terbaca).
+  duplikat, mirror, gabung objek, remesh sederhana, raycast,
+  brush sculpt (Draw/Smooth/Grab/Inflate/Flatten/Crease/Pinch/Clay/
+  Snake Hook) + Symmetry X + Mask per-vertex, undo,
+  ekspor OBJ/STL/glTF, impor OBJ,
+  simpan/buka proyek (file lama tanpa warna/mask tetap terbaca).
   Murni Rust, tanpa dependensi grafis/Android.
 - `crates/app` (`taliat3d-app`) — aplikasi wgpu + winit + egui;
   `android_main` via android-activity (GameActivity), desktop untuk dev.
@@ -124,11 +139,13 @@ menjalankan smoke test emulator (install, launch, tap/swipe, screenshot,
 logcat) sebagai job terpisah `continue-on-error` — GPU runner bisa tidak
 mendukung wgpu, jadi kegagalan emulator bukan bukti aplikasi rusak di HP.
 
-## Roadmap (di luar v0.5)
+## Roadmap (di luar v0.6)
 
-- Gizmo transform sentuh penuh (ring putar, kubus skala, penanda sumbu)
-- Remesh otomatis / subdivisi adaptif
-- Brush Blender lain (Snake Hook, dll.), symmetry sumbu Y/Z
+- Gizmo transform sentuh penuh (ring bisa diseret, kubus skala)
+- Voxel remesh / subdivisi adaptif
+- Brush Blender lain, symmetry sumbu Y/Z
+- MCP server tertanam di aplikasi (DITUNDA sampai aplikasi 100%
+  siap pakai, atas keputusan pemilik)
 - Material lebih kaya
 - Edit mode vertex/edge/face
 - Tekstur/UV, rigging, animasi
