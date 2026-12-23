@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use taliat3d_core::{Brush, History, Scene, Vec3};
+use taliat3d_core::{Axis, Brush, History, Scene, Vec3};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
@@ -686,6 +686,11 @@ fn save_dirs() -> Vec<PathBuf> {
 }
 
 fn write_file(name: &str, contents: &str) -> Result<PathBuf, String> {
+    write_bytes(name, contents.as_bytes())
+}
+
+/// Sama seperti write_file, untuk format biner (STL).
+fn write_bytes(name: &str, contents: &[u8]) -> Result<PathBuf, String> {
     let mut last_err = String::from("tidak ada folder tujuan");
     for dir in save_dirs() {
         match std::fs::create_dir_all(&dir).and_then(|()| {
@@ -780,6 +785,7 @@ struct App {
     brush: Brush,
     brush_radius: f32,
     brush_strength: f32,
+    symmetry_x: bool,
     slot: usize,
     gizmo_mode: GizmoMode,
     gizmo_drag: Option<GizmoDrag>,
@@ -817,6 +823,7 @@ impl Default for App {
             brush: Brush::Draw,
             brush_radius: 0.45,
             brush_strength: 0.35,
+            symmetry_x: false,
             slot: 1,
             gizmo_mode: GizmoMode::Move,
             gizmo_drag: None,
@@ -910,14 +917,26 @@ impl App {
         };
         self.grab_prev_world = Some(world_hit);
         let brush = self.brush;
-        taliat3d_core::sculpt(
-            &mut self.scene.objects[active].mesh,
-            center,
-            radius,
-            strength,
-            brush,
-            grab_delta,
-        );
+        if self.symmetry_x {
+            // Cerminan stroke terhadap bidang X=0 lokal objek (core).
+            taliat3d_core::sculpt_mirrored_x(
+                &mut self.scene.objects[active].mesh,
+                center,
+                radius,
+                strength,
+                brush,
+                grab_delta,
+            );
+        } else {
+            taliat3d_core::sculpt(
+                &mut self.scene.objects[active].mesh,
+                center,
+                radius,
+                strength,
+                brush,
+                grab_delta,
+            );
+        }
         self.dirty = true;
     }
 
@@ -1029,6 +1048,7 @@ fn ui(
     brush: &mut Brush,
     brush_radius: &mut f32,
     brush_strength: &mut f32,
+    symmetry_x: &mut bool,
     slot: &mut usize,
     gizmo_mode: &mut GizmoMode,
     gizmo: Option<[((f32, f32), (f32, f32)); 3]>,
@@ -1052,6 +1072,12 @@ fn ui(
                 *status = match write_file("taliat3d.obj", &taliat3d_core::export_obj(scene)) {
                     Ok(p) => format!("OBJ tersimpan: {}", p.display()),
                     Err(e) => format!("Ekspor gagal: {e}"),
+                };
+            }
+            if ui.button("Ekspor STL").clicked() {
+                *status = match write_bytes("taliat3d.stl", &taliat3d_core::export_stl(scene)) {
+                    Ok(p) => format!("STL tersimpan: {}", p.display()),
+                    Err(e) => format!("Ekspor STL gagal: {e}"),
                 };
             }
             if ui.button("Impor OBJ").clicked() {
@@ -1150,6 +1176,34 @@ fn ui(
                     Err(e) => *status = e,
                 }
             }
+            if ui.button("Duplikat").clicked() {
+                // Snapshot dulu (seperti Subdivide): push history hanya
+                // bila berhasil, agar kegagalan tidak meninggalkan undo kosong.
+                let before = scene.clone();
+                if scene.duplicate_active() {
+                    history.push(&before);
+                    changed = true; // rebuild buffer + autosave draft
+                    *status = "Objek aktif diduplikat.".into();
+                } else {
+                    *status = "Duplikat gagal: tidak ada objek aktif.".into();
+                }
+            }
+            for (label, axis) in [
+                ("Mirror X", Axis::X),
+                ("Mirror Y", Axis::Y),
+                ("Mirror Z", Axis::Z),
+            ] {
+                if ui.button(label).clicked() {
+                    let before = scene.clone();
+                    if scene.mirror_active(axis) {
+                        history.push(&before);
+                        changed = true;
+                        *status = format!("{label}: objek cermin baru dibuat.");
+                    } else {
+                        *status = format!("{label} gagal: tidak ada objek aktif.");
+                    }
+                }
+            }
         });
         // Daftar objek: tap nama untuk menjadikannya aktif.
         ui.horizontal_wrapped(|ui| {
@@ -1184,6 +1238,29 @@ fn ui(
                     changed = true;
                 }
             }
+            // Warna bebas: picker egui. Tanpa push history (berubah tiap
+            // frame saat menyeret); cukup rebuild + autosave ter-throttle.
+            ui.label("Bebas:");
+            let rgb = scene.objects[scene.active].color;
+            let mut color = egui::Color32::from_rgb(
+                (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            );
+            if egui::color_picker::color_edit_button_srgba(
+                ui,
+                &mut color,
+                egui::color_picker::Alpha::Opaque,
+            )
+            .changed()
+            {
+                scene.active_mut().color = [
+                    color.r() as f32 / 255.0,
+                    color.g() as f32 / 255.0,
+                    color.b() as f32 / 255.0,
+                ];
+                changed = true;
+            }
         });
 
         match mode {
@@ -1195,6 +1272,7 @@ fn ui(
                     ui.selectable_value(brush, Brush::Inflate, "Inflate");
                     ui.selectable_value(brush, Brush::Flatten, "Flatten");
                     ui.selectable_value(brush, Brush::Crease, "Crease");
+                    ui.checkbox(symmetry_x, "Symmetry X");
                 });
                 ui.add(egui::Slider::new(brush_radius, 0.05..=1.2).text("Ukuran brush"));
                 ui.add(egui::Slider::new(brush_strength, 0.02..=1.0).text("Kekuatan"));
@@ -1299,6 +1377,7 @@ impl App {
             brush,
             brush_radius,
             brush_strength,
+            symmetry_x,
             slot,
             gizmo_mode,
             status,
@@ -1337,6 +1416,7 @@ impl App {
                 brush,
                 brush_radius,
                 brush_strength,
+                symmetry_x,
                 slot,
                 gizmo_mode,
                 gizmo,
