@@ -903,7 +903,7 @@ impl App {
         let world_hit = taliat3d_core::transform_point(obj, hit);
         let (center, strength, grab_delta) = match self.brush {
             Brush::Draw | Brush::Inflate => (hit, self.brush_strength * 0.12, [0.0; 3]),
-            Brush::Smooth | Brush::Flatten | Brush::Crease => {
+            Brush::Smooth | Brush::Flatten | Brush::Crease | Brush::Pinch | Brush::Clay => {
                 (hit, self.brush_strength, [0.0; 3])
             }
             Brush::Grab => {
@@ -1055,7 +1055,17 @@ fn ui(
     status: &mut String,
 ) -> bool {
     let mut changed = false;
+    // Target sentuh >= 40dp dan jarak antar kontrol rapat tapi tidak
+    // sesak di lebar HP ~360dp.
+    ctx.style_mut(|style| {
+        style.spacing.interact_size.y = 40.0;
+        style.spacing.button_padding = egui::vec2(8.0, 6.0);
+        style.spacing.item_spacing = egui::vec2(6.0, 6.0);
+    });
     egui::TopBottomPanel::top("atas").show(ctx, |ui| {
+        // Inset aman status bar Android (~28dp): tanpa ini baris pertama
+        // panel atas tertimpa jam/ikon status di HP.
+        ui.add_space(28.0);
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(mode, Mode::Object, "Objek");
             ui.selectable_value(mode, Mode::Sculpt, "Sculpt");
@@ -1078,6 +1088,12 @@ fn ui(
                 *status = match write_bytes("taliat3d.stl", &taliat3d_core::export_stl(scene)) {
                     Ok(p) => format!("STL tersimpan: {}", p.display()),
                     Err(e) => format!("Ekspor STL gagal: {e}"),
+                };
+            }
+            if ui.button("Ekspor glTF").clicked() {
+                *status = match write_file("taliat3d.gltf", &taliat3d_core::export_gltf(scene)) {
+                    Ok(p) => format!("glTF tersimpan: {}", p.display()),
+                    Err(e) => format!("Ekspor glTF gagal: {e}"),
                 };
             }
             if ui.button("Impor OBJ").clicked() {
@@ -1123,7 +1139,9 @@ fn ui(
                 }
             }
         });
-        ui.label(&*status);
+        // Status satu baris terpotong: path panjang tidak lagi memakan
+        // dua baris besar di panel atas.
+        ui.add(egui::Label::new(&*status).truncate());
     });
 
     egui::TopBottomPanel::bottom("bawah").show(ctx, |ui| {
@@ -1138,7 +1156,7 @@ fn ui(
                 scene.add_cube();
                 changed = true;
             }
-            if ui.button("+ Cylinder").clicked() {
+            if ui.button("+ Cyl").clicked() {
                 history.push(scene);
                 scene.add_cylinder();
                 changed = true;
@@ -1153,7 +1171,15 @@ fn ui(
                 scene.add_plane();
                 changed = true;
             }
-            if ui.button("Ganti objek").clicked() {
+            if ui.button("+ Torus").clicked() {
+                history.push(scene);
+                scene.add_torus();
+                changed = true;
+            }
+        });
+        // Baris aksi objek terpisah dari primitive supaya tidak overflow.
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Ganti").clicked() {
                 scene.cycle_active();
                 changed = true;
             }
@@ -1226,13 +1252,15 @@ fn ui(
                     (rgb[2] * 255.0) as u8,
                 );
                 let selected = scene.objects[scene.active].color == rgb;
-                let button = egui::Button::new(name).fill(fill);
+                // Swatch 40x40 tanpa teks: 6 preset + picker muat satu
+                // baris di 360dp (nama tetap ada sebagai tooltip).
+                let button = egui::Button::new("").fill(fill).min_size(egui::vec2(40.0, 40.0));
                 let button = if selected {
                     button.stroke(egui::Stroke::new(2.0_f32, egui::Color32::WHITE))
                 } else {
                     button
                 };
-                if ui.add(button).clicked() && !selected {
+                if ui.add(button).on_hover_text(name).clicked() && !selected {
                     history.push(scene);
                     scene.active_mut().color = rgb;
                     changed = true;
@@ -1265,15 +1293,37 @@ fn ui(
 
         match mode {
             Mode::Sculpt => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(brush, Brush::Draw, "Draw");
-                    ui.selectable_value(brush, Brush::Smooth, "Smooth");
-                    ui.selectable_value(brush, Brush::Grab, "Grab");
-                    ui.selectable_value(brush, Brush::Inflate, "Inflate");
-                    ui.selectable_value(brush, Brush::Flatten, "Flatten");
-                    ui.selectable_value(brush, Brush::Crease, "Crease");
-                    ui.checkbox(symmetry_x, "Symmetry X");
-                });
+                // Grid brush 3 kolom: tidak ada lagi brush turun baris
+                // sendirian di lebar ~360dp.
+                let brushes = [
+                    (Brush::Draw, "Draw"),
+                    (Brush::Smooth, "Smooth"),
+                    (Brush::Grab, "Grab"),
+                    (Brush::Inflate, "Inflate"),
+                    (Brush::Flatten, "Flatten"),
+                    (Brush::Crease, "Crease"),
+                    (Brush::Pinch, "Pinch"),
+                    (Brush::Clay, "Clay"),
+                ];
+                let cell = (ui.available_width() - 12.0) / 3.0;
+                for row in brushes.chunks(3) {
+                    ui.horizontal(|ui| {
+                        for (value, label) in row {
+                            if ui
+                                .add_sized(
+                                    [cell, 40.0],
+                                    egui::Button::new(*label)
+                                        .selected(*brush == *value),
+                                )
+                                .clicked()
+                            {
+                                *brush = *value;
+                            }
+                        }
+                    });
+                }
+                ui.checkbox(symmetry_x, "Symmetry X");
+                ui.spacing_mut().slider_width = (ui.available_width() - 150.0).max(100.0);
                 ui.add(egui::Slider::new(brush_radius, 0.05..=1.2).text("Ukuran brush"));
                 ui.add(egui::Slider::new(brush_strength, 0.02..=1.0).text("Kekuatan"));
             }
@@ -1333,6 +1383,8 @@ fn ui(
                 }
             }
         }
+        // Inset aman gesture bar Android di bawah panel.
+        ui.add_space(16.0);
     });
     if let Some(segments) = gizmo {
         // Segmen dalam piksel fisik; painter egui memakai points.
