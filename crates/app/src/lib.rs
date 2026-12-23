@@ -481,6 +481,7 @@ struct GpuVertex {
     position: [f32; 3],
     normal: [f32; 3],
     color: [f32; 3],
+    uv: [f32; 2],
 }
 
 #[repr(C)]
@@ -643,6 +644,9 @@ struct ObjectBuffers {
     indices_copy: Vec<u32>,
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    // Hash bytes tekstur yang sedang terpasang di bind_group
+    // (0 = putih polos); berubah -> bind group dibuat ulang.
+    texture_key: u64,
 }
 
 struct Gfx {
@@ -656,6 +660,10 @@ struct Gfx {
     bg_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     uniform_layout: wgpu::BindGroupLayout,
+    // Tekstur putih 1x1 + sampler bersama: objek tanpa tekstur
+    // memakai pipeline yang sama persis.
+    white_view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
     // Bayangan blob: buffer segitiga elips yang ditulis ulang tiap
     // frame mode Render (kecil, 32 segitiga).
     shadow_vertices: wgpu::Buffer,
@@ -677,8 +685,10 @@ struct Gfx {
 const SHADER: &str = r#"
 struct Uniform { mvp: mat4x4<f32>, model: mat4x4<f32>, tint: vec4<f32>, params: vec4<f32>, camera: vec4<f32>, lights: vec4<f32>, grade: vec4<f32>, bg_top: vec4<f32>, bg_bottom: vec4<f32>, screen: vec4<f32> }
 @group(0) @binding(0) var<uniform> u: Uniform;
-struct VsIn { @location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec3<f32> }
-struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) normal: vec3<f32>, @location(1) color: vec3<f32>, @location(2) world: vec3<f32> }
+struct VsIn { @location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec3<f32>, @location(3) uv: vec2<f32> }
+struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) normal: vec3<f32>, @location(1) color: vec3<f32>, @location(2) world: vec3<f32>, @location(3) uv: vec2<f32> }
+@group(0) @binding(1) var diffuse_tex: texture_2d<f32>;
+@group(0) @binding(2) var diffuse_sampler: sampler;
 // Compositing ringan: tone mapping filmic sederhana + kontras +
 // saturasi + vignette. Hanya aktif di mode Render (lights.w = 1);
 // mode lain lolos apa adanya agar viewport sculpt tidak berubah rasa.
@@ -699,6 +709,7 @@ fn grade(color: vec3<f32>, frag_pos: vec2<f32>) -> vec3<f32> {
     out.normal = mat3x3<f32>(u.model[0].xyz, u.model[1].xyz, u.model[2].xyz) * in.normal;
     out.color = in.color;
     out.world = (u.model * vec4<f32>(in.pos, 1.0)).xyz;
+    out.uv = in.uv;
     return out;
 }
 @fragment fn fs_mesh(in: VsOut) -> @location(0) vec4<f32> {
@@ -719,7 +730,11 @@ fn grade(color: vec3<f32>, frag_pos: vec2<f32>) -> vec3<f32> {
     let halfway = normalize(key_dir + view);
     let specular = u.params.z * u.lights.x * pow(max(dot(n, halfway), 0.0), u.params.w);
     let fresnel = pow(1.0 - max(dot(n, view), 0.0), 3.0) * u.params.z * 0.35;
-    let lit = in.color * u.tint.rgb * shade
+    // Tekstur diffuse (putih 1x1 bila objek tanpa tekstur) dikali
+    // warna vertex/material. V dibalik: UV OBJ asal bawah-kiri,
+    // gambar asal atas-kiri.
+    let tex = textureSample(diffuse_tex, diffuse_sampler, vec2<f32>(in.uv.x, 1.0 - in.uv.y)).rgb;
+    let lit = in.color * tex * u.tint.rgb * shade
         + vec3<f32>(specular + fresnel)
         + vec3<f32>(0.85, 0.9, 1.0) * rim * 0.55;
     return vec4<f32>(grade(lit, in.clip.xy), 1.0);
@@ -730,6 +745,7 @@ fn grade(color: vec3<f32>, frag_pos: vec2<f32>) -> vec3<f32> {
     out.normal = vec3<f32>(0.0, 1.0, 0.0);
     out.color = in.color;
     out.world = in.pos;
+    out.uv = in.uv;
     return out;
 }
 @fragment fn fs_line(in: VsOut) -> @location(0) vec4<f32> {
@@ -776,9 +792,38 @@ fn make_depth(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureVi
         .create_view(&wgpu::TextureViewDescriptor::default())
 }
 
+fn make_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform: &wgpu::Buffer,
+    texture_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(texture_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
 fn make_uniform(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
+    texture_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
 ) -> (wgpu::Buffer, wgpu::BindGroup) {
     use wgpu::util::DeviceExt;
     let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -792,15 +837,107 @@ fn make_uniform(
         )),
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: buffer.as_entire_binding(),
-        }],
-    });
+    let bind_group = make_bind_group(device, layout, &buffer, texture_view, sampler);
     (buffer, bind_group)
+}
+
+/// Batas sisi tekstur yang disimpan/diupload; gambar lebih besar
+/// diperkecil proporsional saat dipasang (hemat RAM/VRAM HP).
+const MAX_TEXTURE_EDGE: u32 = 2048;
+
+/// Dekode PNG/JPG jadi RGBA, perkecil bila sisi > MAX_TEXTURE_EDGE.
+/// None bila bytes bukan gambar yang dikenal.
+fn decode_texture(encoded: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let image = image::load_from_memory(encoded).ok()?;
+    let image = if image.width() > MAX_TEXTURE_EDGE || image.height() > MAX_TEXTURE_EDGE {
+        image.thumbnail(MAX_TEXTURE_EDGE, MAX_TEXTURE_EDGE)
+    } else {
+        image
+    };
+    let rgba = image.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some((w, h, rgba.into_raw()))
+}
+
+/// Siapkan tekstur untuk disimpan di objek: validasi dekode, dan bila
+/// harus diperkecil, simpan ulang sebagai PNG hasil perkecilan supaya
+/// file proyek/draft tidak membawa gambar raksasa.
+fn prepare_texture(
+    name: &str,
+    encoded: Vec<u8>,
+) -> Result<taliat3d_core::Texture, String> {
+    let image = image::load_from_memory(&encoded)
+        .map_err(|e| format!("{name} bukan PNG/JPG yang terbaca: {e}"))?;
+    if image.width() <= MAX_TEXTURE_EDGE && image.height() <= MAX_TEXTURE_EDGE {
+        return Ok(taliat3d_core::Texture {
+            name: name.to_string(),
+            encoded,
+        });
+    }
+    let small = image.thumbnail(MAX_TEXTURE_EDGE, MAX_TEXTURE_EDGE).to_rgba8();
+    let (w, h) = small.dimensions();
+    let png = taliat3d_core::encode_png_rgba(w, h, &small)?;
+    Ok(taliat3d_core::Texture {
+        name: name.to_string(),
+        encoded: png,
+    })
+}
+
+/// Kunci identitas tekstur untuk cache bind group (0 = tanpa tekstur).
+fn texture_key(texture: &Option<taliat3d_core::Texture>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    match texture {
+        None => 0,
+        Some(t) => {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            t.encoded.hash(&mut hasher);
+            hasher.finish() | 1
+        }
+    }
+}
+
+/// Upload tekstur diffuse ke GPU; None bila dekode gagal (pemanggil
+/// memakai putih polos). Tanpa mipmap: filter linear saja.
+fn upload_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &taliat3d_core::Texture,
+) -> Option<wgpu::TextureView> {
+    let (width, height, rgba) = decode_texture(&texture.encoded)?;
+    let gpu = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("diffuse"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &gpu,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    Some(gpu.create_view(&wgpu::TextureViewDescriptor::default()))
 }
 
 const SHADOW_SEGMENTS: usize = 32;
@@ -822,7 +959,7 @@ fn make_pipelines(
     let vertex_layout = wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<GpuVertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3],
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x2],
     };
     let make = |vs: &str,
                 fs: &str,
@@ -920,12 +1057,14 @@ fn shadow_vertices(bounds: (Vec3, Vec3)) -> Vec<GpuVertex> {
             ],
             normal: [factor, 1.0, 0.0],
             color: [0.0; 3],
+            uv: [0.0; 2],
         }
     };
     let middle = GpuVertex {
         position: center,
         normal: [1.0, 1.0, 0.0],
         color: [0.0; 3],
+        uv: [0.0; 2],
     };
     let mut out = Vec::with_capacity(SHADOW_SEGMENTS * 3);
     for i in 0..SHADOW_SEGMENTS {
@@ -1060,16 +1199,34 @@ impl Gfx {
         let uniform_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: None,
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
                     },
-                    count: None,
-                }],
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
             });
         let pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1080,6 +1237,51 @@ impl Gfx {
         let pipelines = make_pipelines(&device, &pipeline_layout, &shader, format);
         let (mesh_pipeline, line_pipeline, bg_pipeline, shadow_pipeline) = pipelines;
 
+        // Tekstur putih 1x1 untuk objek tanpa tekstur + sampler bersama
+        // (linear, repeat supaya UV di luar 0..1 tetap masuk akal).
+        let white = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("white"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &white,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[255, 255, 255, 255],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let white_view = white.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("diffuse sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
         // Grid lantai + sumbu XYZ.
         let mut grid: Vec<GpuVertex> = Vec::new();
         let mut line = |a: Vec3, b: Vec3, color: [f32; 3]| {
@@ -1088,6 +1290,7 @@ impl Gfx {
                     position,
                     normal: [0.0, 1.0, 0.0],
                     color,
+                    uv: [0.0; 2],
                 });
             }
         };
@@ -1105,9 +1308,9 @@ impl Gfx {
             contents: bytemuck::cast_slice(&grid),
             usage: wgpu::BufferUsages::VERTEX,
         });
-        let (grid_uniform, grid_bind_group) = make_uniform(&device, &uniform_layout);
-        let (bg_uniform, bg_bind_group) = make_uniform(&device, &uniform_layout);
-        let (shadow_uniform, shadow_bind_group) = make_uniform(&device, &uniform_layout);
+        let (grid_uniform, grid_bind_group) = make_uniform(&device, &uniform_layout, &white_view, &sampler);
+        let (bg_uniform, bg_bind_group) = make_uniform(&device, &uniform_layout, &white_view, &sampler);
+        let (shadow_uniform, shadow_bind_group) = make_uniform(&device, &uniform_layout, &white_view, &sampler);
         let shadow_vertices = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("blob shadow"),
             size: (SHADOW_SEGMENTS * 3 * std::mem::size_of::<GpuVertex>()) as u64,
@@ -1140,6 +1343,8 @@ impl Gfx {
             bg_pipeline,
             shadow_pipeline,
             uniform_layout,
+            white_view,
+            sampler,
             shadow_vertices,
             shadow_uniform,
             shadow_bind_group,
@@ -1166,6 +1371,26 @@ impl Gfx {
         self.depth_view = make_depth(&self.device, width, height);
     }
 
+    /// Bind group objek: teksturnya sendiri bila ada dan terbaca,
+    /// selain itu putih polos.
+    fn object_bind_group(
+        &self,
+        uniform: &wgpu::Buffer,
+        obj: &taliat3d_core::Object,
+    ) -> wgpu::BindGroup {
+        let view = obj
+            .texture
+            .as_ref()
+            .and_then(|t| upload_texture(&self.device, &self.queue, t));
+        make_bind_group(
+            &self.device,
+            &self.uniform_layout,
+            uniform,
+            view.as_ref().unwrap_or(&self.white_view),
+            &self.sampler,
+        )
+    }
+
     fn rebuild_objects(&mut self, scene: &Scene) {
         use wgpu::util::DeviceExt;
         // Jalur cepat sculpt/transform: jumlah objek & vertex/index tidak
@@ -1176,7 +1401,22 @@ impl Gfx {
                     && b.indices_copy == o.mesh.indices
             })
         {
+            // Tekstur berubah (pasang/hapus/undo) -> bind group saja
+            // yang dibuat ulang, buffer vertex tetap jalur cepat.
+            let mut refreshed: Vec<Option<wgpu::BindGroup>> = Vec::new();
             for (buffers, obj) in self.objects.iter().zip(&scene.objects) {
+                refreshed.push(
+                    (buffers.texture_key != texture_key(&obj.texture))
+                        .then(|| self.object_bind_group(&buffers.uniform, obj)),
+                );
+            }
+            for ((buffers, obj), bind_group) in
+                self.objects.iter_mut().zip(&scene.objects).zip(refreshed)
+            {
+                if let Some(bind_group) = bind_group {
+                    buffers.bind_group = bind_group;
+                    buffers.texture_key = texture_key(&obj.texture);
+                }
                 let vertices: Vec<GpuVertex> = obj
                     .mesh
                     .vertices
@@ -1192,6 +1432,7 @@ impl Gfx {
                             position: v.position,
                             normal: v.normal,
                             color: [color[0] * shade, color[1] * shade, color[2] * shade],
+                            uv: obj.mesh.uv_at(i),
                         }
                     })
                     .collect();
@@ -1219,10 +1460,13 @@ impl Gfx {
                             position: v.position,
                             normal: v.normal,
                             color: [color[0] * shade, color[1] * shade, color[2] * shade],
+                            uv: obj.mesh.uv_at(i),
                         }
                     })
                     .collect();
-                let (uniform, bind_group) = make_uniform(&self.device, &self.uniform_layout);
+                let (uniform, _) =
+                    make_uniform(&self.device, &self.uniform_layout, &self.white_view, &self.sampler);
+                let bind_group = self.object_bind_group(&uniform, obj);
                 ObjectBuffers {
                     vertices: self.device.create_buffer_init(
                         &wgpu::util::BufferInitDescriptor {
@@ -1243,6 +1487,7 @@ impl Gfx {
                     indices_copy: obj.mesh.indices.clone(),
                     uniform,
                     bind_group,
+                    texture_key: texture_key(&obj.texture),
                 }
             })
             .collect();
@@ -1361,15 +1606,156 @@ fn request_import_picker() -> Result<(), String> {
     for name in ["impor-terpilih.obj", "impor-terpilih.nama", "impor-batal.txt"] {
         let _ = std::fs::remove_file(dir.join(name));
     }
+    let _ = std::fs::remove_dir_all(dir.join("tekstur"));
     std::fs::write(dir.join("minta-impor.txt"), "obj")
         .map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 /// Hasil pemilih file yang menunggu diproses Rust.
 enum ImportPick {
-    /// (nama asli file, isi OBJ)
-    Picked(String, String),
+    Picked {
+        /// (nama asli, isi OBJ); None bila hanya gambar yang dipilih
+        /// (tekstur untuk objek aktif).
+        obj: Option<(String, String)>,
+        /// (nama file, bytes) gambar tekstur pendamping.
+        textures: Vec<(String, Vec<u8>)>,
+    },
     Cancelled,
+}
+
+/// Skor kecocokan nama tekstur untuk satu objek; <= 0 = tidak cocok.
+/// Pola ekstrak AssetStudio: objek `..._body01`, diffuse
+/// `..._body01_d.png`; peta lain (_n normal, _m metal, _e emissive,
+/// _g gloss) dihukum supaya tidak salah pasang.
+fn texture_match_score(object_name: &str, texture_name: &str) -> i32 {
+    let norm = |s: &str| {
+        s.to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+    };
+    let obj = norm(object_name);
+    let stem = texture_name
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(texture_name);
+    let tex = norm(stem);
+    if obj.is_empty() || tex.is_empty() {
+        return 0;
+    }
+    let mut score = if tex == obj {
+        100
+    } else if tex.starts_with(&obj) {
+        80
+    } else if obj.starts_with(&tex) {
+        60
+    } else if tex.contains(&obj) || obj.contains(&tex) {
+        40
+    } else {
+        return 0;
+    };
+    let lower = stem.to_lowercase();
+    if ["_d", "_diffuse", "_albedo", "_basecolor", "_base", "_color"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+    {
+        score += 30;
+    }
+    if ["_n", "_normal", "_m", "_metal", "_e", "_emissive", "_g", "_gloss", "_s", "_r", "_ao", "_rough"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+    {
+        score -= 90;
+    }
+    score
+}
+
+/// Pasangkan tekstur ke objek berdasarkan nama: hasil per objek
+/// indeks teksturnya, plus daftar tekstur yang tidak terpakai.
+/// Satu tekstur + satu objek selalu dipasangkan apa pun namanya.
+fn match_textures(
+    object_names: &[String],
+    texture_names: &[String],
+) -> (Vec<Option<usize>>, Vec<usize>) {
+    let mut assignment: Vec<Option<usize>> = vec![None; object_names.len()];
+    let mut used = vec![false; texture_names.len()];
+    if object_names.len() == 1 && texture_names.len() == 1 {
+        assignment[0] = Some(0);
+        used[0] = true;
+    } else {
+        // Serakah dari skor tertinggi: tiap tekstur sekali pakai.
+        let mut pairs: Vec<(i32, usize, usize)> = Vec::new();
+        for (oi, obj) in object_names.iter().enumerate() {
+            for (ti, tex) in texture_names.iter().enumerate() {
+                let score = texture_match_score(obj, tex);
+                if score > 0 {
+                    pairs.push((score, oi, ti));
+                }
+            }
+        }
+        pairs.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, oi, ti) in pairs {
+            if assignment[oi].is_none() && !used[ti] {
+                assignment[oi] = Some(ti);
+                used[ti] = true;
+            }
+        }
+    }
+    let unused = used
+        .iter()
+        .enumerate()
+        .filter(|(_, &u)| !u)
+        .map(|(i, _)| i)
+        .collect();
+    (assignment, unused)
+}
+
+/// Impor OBJ (multi-grup jadi multi-objek) + pasang tekstur
+/// pendampingnya ke scene. Mengembalikan ringkasan untuk status.
+/// Err hanya bila OBJ-nya sendiri rusak; tekstur yang gagal/tidak
+/// cocok dilaporkan di ringkasan, bukan menggagalkan impor.
+fn import_with_textures(
+    scene: &mut Scene,
+    obj_text: &str,
+    textures: &[(String, Vec<u8>)],
+) -> Result<String, String> {
+    let objects = taliat3d_core::import_obj_objects(obj_text)?;
+    let names: Vec<String> = objects.iter().map(|o| o.name.clone()).collect();
+    let texture_names: Vec<String> = textures.iter().map(|(n, _)| n.clone()).collect();
+    let (assignment, unused) = match_textures(&names, &texture_names);
+    let first = scene.objects.len();
+    for obj in objects {
+        scene.add_imported(obj);
+    }
+    let mut notes: Vec<String> = Vec::new();
+    let mut attached = 0usize;
+    for (i, slot) in assignment.iter().enumerate() {
+        if let Some(ti) = slot {
+            let (name, bytes) = &textures[*ti];
+            match prepare_texture(name, bytes.clone()) {
+                Ok(texture) => {
+                    scene.objects[first + i].texture = Some(texture);
+                    // Warna material mengalikan tekstur; putih supaya
+                    // warna tekstur tampil asli, bukan tertintai tanah liat.
+                    scene.objects[first + i].color = [1.0, 1.0, 1.0];
+                    attached += 1;
+                }
+                Err(e) => notes.push(e),
+            }
+        }
+    }
+    if !unused.is_empty() {
+        let names: Vec<&str> = unused.iter().map(|&i| textures[i].0.as_str()).collect();
+        notes.push(format!("tekstur tidak terpasang: {}", names.join(", ")));
+    }
+    let mut summary = format!("{} objek", names.len());
+    if attached > 0 {
+        summary.push_str(&format!(", {attached} bertekstur"));
+    }
+    if !notes.is_empty() {
+        summary.push_str(&format!(" ({})", notes.join("; ")));
+    }
+    Ok(summary)
 }
 
 /// Ambil hasil pilihan SAF bila sudah ada; penanda selalu dihapus
@@ -1382,16 +1768,34 @@ fn take_import_pick() -> Option<ImportPick> {
         return Some(ImportPick::Cancelled);
     }
     let name_path = dir.join("impor-terpilih.nama");
-    let name = std::fs::read_to_string(&name_path).ok()?;
+    let manifest = std::fs::read_to_string(&name_path).ok()?;
+    let mut lines = manifest.lines();
+    let obj_name = lines.next().unwrap_or("").trim().to_string();
+    let texture_names: Vec<String> = lines
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
     let obj_path = dir.join("impor-terpilih.obj");
-    let text = std::fs::read_to_string(&obj_path).unwrap_or_default();
+    let obj = if obj_name.is_empty() {
+        None
+    } else {
+        Some((
+            obj_name,
+            std::fs::read_to_string(&obj_path).unwrap_or_default(),
+        ))
+    };
+    let mut textures = Vec::new();
+    for name in &texture_names {
+        // Nama sudah disanitasi Kotlin; tetap jaga-jaga dari path liar.
+        let safe = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        if let Ok(bytes) = std::fs::read(dir.join("tekstur").join(safe)) {
+            textures.push((name.clone(), bytes));
+        }
+    }
     let _ = std::fs::remove_file(&name_path);
     let _ = std::fs::remove_file(&obj_path);
-    let name = name.trim();
-    Some(ImportPick::Picked(
-        if name.is_empty() { "file terpilih".into() } else { name.to_string() },
-        text,
-    ))
+    let _ = std::fs::remove_dir_all(dir.join("tekstur"));
+    Some(ImportPick::Picked { obj, textures })
 }
 
 /// Draft autosave: file terpisah di penyimpanan internal aplikasi, tidak
@@ -2095,6 +2499,47 @@ ui.horizontal_wrapped(|ui| {
     ui.selectable_value(material, MaterialView::Clay, "Tanah Liat");
     ui.selectable_value(material, MaterialView::Skin, "Kulit");
     ui.selectable_value(material, MaterialView::Metal, "Logam");
+});
+// Tekstur diffuse objek aktif (v1.5): status + pasang/hapus.
+ui.horizontal_wrapped(|ui| {
+    ui.label("Tekstur:");
+    match &scene.objects[scene.active].texture {
+        Some(texture) => {
+            let kb = texture.encoded.len() / 1024;
+            ui.label(format!("{} ({kb} KB)", texture.name));
+            if ui.button("Hapus Tekstur").clicked() {
+                history.push(scene);
+                scene.active_mut().texture = None;
+                changed = true;
+                *status = "Tekstur objek aktif dihapus.".into();
+            }
+        }
+        None => {
+            ui.label(if scene.objects[scene.active].mesh.has_uvs() {
+                "tanpa tekstur"
+            } else {
+                "tanpa tekstur (mesh tanpa UV)"
+            });
+        }
+    }
+    if ui
+        .button("Pilih Tekstur")
+        .on_hover_text("Pilih gambar PNG/JPG untuk objek aktif (atau OBJ + teksturnya sekaligus lewat File > Impor OBJ)")
+        .clicked()
+    {
+        #[cfg(target_os = "android")]
+        {
+            *status = match request_import_picker() {
+                Ok(()) => "Memilih gambar tekstur…".into(),
+                Err(e) => format!("Pilih tekstur gagal: {e}"),
+            };
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            *status =
+                "Desktop: taruh PNG/JPG di folder yang sama dengan taliat3d.obj, lalu Impor OBJ.".into();
+        }
+    }
 });
 // Warna material objek aktif: preset sekali tap. Di mode Paint,
 // preset/picker memilih warna cat, bukan warna material.
@@ -2897,18 +3342,49 @@ fn ui(
                                 {
                                     *status = match read_file("taliat3d.obj") {
                                         Ok((path, text)) => {
-                                            match taliat3d_core::import_obj(&text) {
-                                                Ok(obj) => {
-                                                    history.push(scene);
-                                                    let name = obj.name.clone();
-                                                    scene.add_imported(obj);
+                                            // Tekstur pendamping: PNG/JPG di
+                                            // folder yang sama dengan OBJ.
+                                            let mut textures = Vec::new();
+                                            if let Some(dir) = path.parent() {
+                                                if let Ok(entries) =
+                                                    std::fs::read_dir(dir)
+                                                {
+                                                    for entry in entries.flatten() {
+                                                        let name = entry
+                                                            .file_name()
+                                                            .to_string_lossy()
+                                                            .to_string();
+                                                        let lower =
+                                                            name.to_lowercase();
+                                                        if lower.ends_with(".png")
+                                                            || lower.ends_with(".jpg")
+                                                            || lower.ends_with(".jpeg")
+                                                        {
+                                                            if let Ok(bytes) =
+                                                                std::fs::read(entry.path())
+                                                            {
+                                                                textures
+                                                                    .push((name, bytes));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            let before = scene.clone();
+                                            match import_with_textures(
+                                                scene, &text, &textures,
+                                            ) {
+                                                Ok(summary) => {
+                                                    history.push(&before);
                                                     changed = true;
                                                     format!(
-                                                        "OBJ diimpor sebagai {name}: {}",
+                                                        "OBJ diimpor ({summary}): {}",
                                                         path.display()
                                                     )
                                                 }
-                                                Err(e) => format!("File OBJ rusak: {e}"),
+                                                Err(e) => {
+                                                    format!("File OBJ rusak: {e}")
+                                                }
                                             }
                                         }
                                         Err(e) => format!("Impor gagal: {e}"),
@@ -3359,17 +3835,45 @@ impl App {
         // Hasil pemilih file SAF (Kotlin) dicek tiap frame; penanda
         // sudah dihapus take_import_pick sebelum diproses di sini.
         match take_import_pick() {
-            Some(ImportPick::Picked(file_name, text)) => {
-                match taliat3d_core::import_obj(&text) {
-                    Ok(obj) => {
-                        history.push(scene);
-                        let name = obj.name.clone();
-                        scene.add_imported(obj);
-                        *dirty = true;
-                        *autosave_pending = true;
-                        *status = format!("OBJ {file_name} diimpor sebagai {name}. Bila rebahan: mode Objek > Tegakkan.");
+            Some(ImportPick::Picked { obj, textures }) => {
+                match obj {
+                    Some((file_name, text)) => {
+                        let before = scene.clone();
+                        match import_with_textures(scene, &text, &textures) {
+                            Ok(summary) => {
+                                history.push(&before);
+                                *dirty = true;
+                                *autosave_pending = true;
+                                *status = format!("OBJ {file_name} diimpor: {summary}. Bila rebahan: mode Objek > Tegakkan.");
+                            }
+                            Err(e) => *status = format!("File {file_name} rusak: {e}"),
+                        }
                     }
-                    Err(e) => *status = format!("File {file_name} rusak: {e}"),
+                    None if !textures.is_empty() => {
+                        // Hanya gambar dipilih: pasang ke objek aktif
+                        // (yang paling cocok namanya, atau yang pertama).
+                        let active_name = scene.objects[scene.active].name.clone();
+                        let texture_names: Vec<String> =
+                            textures.iter().map(|(n, _)| n.clone()).collect();
+                        let (assignment, _) =
+                            match_textures(&[active_name], &texture_names);
+                        let ti = assignment[0].unwrap_or(0);
+                        let (name, bytes) = &textures[ti];
+                        match prepare_texture(name, bytes.clone()) {
+                            Ok(texture) => {
+                                history.push(scene);
+                                scene.objects[scene.active].texture = Some(texture);
+                                *dirty = true;
+                                *autosave_pending = true;
+                                *status = format!(
+                                    "Tekstur {name} dipasang ke {}.",
+                                    scene.objects[scene.active].name
+                                );
+                            }
+                            Err(e) => *status = e,
+                        }
+                    }
+                    None => *status = "Tidak ada file yang dipilih.".into(),
                 }
             }
             Some(ImportPick::Cancelled) => {
@@ -4383,5 +4887,82 @@ mod tests {
             let r = upright_rotation_x(start);
             assert!(r.abs() <= std::f32::consts::PI, "{start} -> {r}");
         }
+    }
+
+    #[test]
+    fn texture_matching_zhuxin_pattern() {
+        // Pola ekstrak AssetStudio: grup per bagian, diffuse _d,
+        // peta lain yang tidak boleh salah pasang.
+        let objects: Vec<String> = [
+            "125_zhuxin_skin04_high_body01",
+            "125_zhuxin_skin04_high_hair",
+            "125_zhuxin_skin04_high_weapon",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let textures: Vec<String> = [
+            "125_zhuxin_skin04_high_body01_n5x5.png",
+            "125_zhuxin_skin04_high_hair_d.png",
+            "125_zhuxin_skin04_high_body01_d.png",
+            "125_zhuxin_skin04_high_weapon_m.png",
+            "tidak_nyambung.png",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (assignment, unused) = match_textures(&objects, &textures);
+        assert_eq!(assignment[0], Some(2), "body01 dapat diffuse-nya");
+        assert_eq!(assignment[1], Some(1), "hair dapat diffuse-nya");
+        assert_eq!(assignment[2], None, "weapon hanya punya peta _m");
+        assert!(unused.contains(&0) && unused.contains(&3) && unused.contains(&4));
+        // Satu tekstur + satu objek: selalu pasang.
+        let (assignment, unused) =
+            match_textures(&["Apa".into()], &["gambar.png".into()]);
+        assert_eq!(assignment, vec![Some(0)]);
+        assert!(unused.is_empty());
+    }
+
+    #[test]
+    fn import_with_textures_attaches_and_reports() {
+        let png = taliat3d_core::encode_png_rgba(2, 2, &[255, 0, 0, 255].repeat(4))
+            .expect("png tes");
+        // Dekode + siapkan tekstur valid; bytes rusak ditolak.
+        let (w, h, rgba) = decode_texture(&png).expect("dekode png");
+        assert_eq!((w, h, rgba.len()), (2, 2, 16));
+        assert!(prepare_texture("x.png", vec![1, 2, 3]).is_err());
+
+        let obj = "\
+o hero_body01
+v 0 0 0
+v 1 0 0
+v 0 1 0
+vt 0 0
+vt 1 0
+vt 0 1
+f 1/1 2/2 3/3
+o hero_hair
+v 0 2 0
+v 1 2 0
+v 0 3 0
+f 4/1 5/2 6/3
+";
+        let mut scene = Scene::new();
+        let before = scene.objects.len();
+        let summary = import_with_textures(
+            &mut scene,
+            obj,
+            &[
+                ("hero_body01_d.png".into(), png.clone()),
+                ("hero_hair_d.png".into(), png),
+                ("sisa.png".into(), vec![9, 9, 9]),
+            ],
+        )
+        .expect("impor bertekstur");
+        assert_eq!(scene.objects.len(), before + 2);
+        assert!(scene.objects[before].texture.is_some());
+        assert!(scene.objects[before + 1].texture.is_some());
+        assert!(summary.contains("2 objek, 2 bertekstur"), "{summary}");
+        assert!(summary.contains("sisa.png"), "{summary}");
     }
 }
