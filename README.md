@@ -7,9 +7,10 @@ Aplikasi Android modeling + sculpting 3D di HP, full Rust — singkatan dari
 kelas Helio G99. Hasil kerja bisa diekspor (OBJ/STL/glTF) dan dilanjutkan di
 Blender desktop.
 
-Status: **v0.9 — animasi keyframe di atas rig: timeline, rekam/hapus
-keyframe, play 24 fps + loop, preset Jalan di tempat (di atas
-rigging + mode Pose v0.8)**.
+Status: **v1.0 — tonggak aplikasi siap pakai: modeling + sculpt +
+vertex paint + rigging + animasi keyframe + render ringan +
+compositing (mode Render: preset Studio/Outdoor/Malam, cahaya
+3 titik, bayangan lantai, grading, ekspor PNG)**.
 MCP server
 ditunda atas keputusan pemilik sampai aplikasi 100% siap pakai. v0.1 dan v0.2
 sudah dites normal di Tecno Pova 7 4G
@@ -88,6 +89,15 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
 - **Tampilan**: Tanah Liat / Kulit / Logam — preset shading viewport
   (ambient/diffuse/specular/fresnel sederhana), hanya tampilan,
   tidak mengubah mesh atau file ekspor.
+- **Mode Render**: hasil bersih tanpa grid/penanda objek aktif.
+  Preset **Studio / Outdoor / Malam**, latar **Gelap / Terang /
+  Gradien**, slider cahaya **key/fill/rim**, **bayangan lantai**
+  (blob shadow elips di dasar scene), dan compositing ringan di
+  shader: **exposure** (tone mapping filmic sederhana), **kontras**,
+  **saturasi**, **vignette**. Satu jari orbit untuk membingkai.
+  **Ekspor PNG** me-render offscreen (tanpa panel) ke
+  `taliat3d.png` di folder ekspor yang sama, sisi terpanjang maks
+  1280 px.
 - **Remesh** di panel bawah: subdivisi sekali (bila masih di bawah
   batas 250.000 vertex) lalu penghalusan Taubin terbatas supaya
   topologi lebih rata untuk sculpt berikutnya; area termask dan tepi
@@ -118,7 +128,7 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
   jatuh ke `Android/data/com.pedjoeangsolo.taliat3d/files/Taliat3D`.
   Path persisnya selalu ditampilkan di panel atas setelah berhasil/gagal.
 
-## Batasan v0.9
+## Batasan v1.0
 
 - Primitive sphere/cube/cylinder/cone/plane/torus; remesh masih
   sederhana (subdivisi + penghalusan, bukan voxel/adaptif), sculpt
@@ -134,7 +144,11 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
   menulis mesh ter-pose saat itu, belum menyertakan skeleton
   maupun animasi (ekspor glTF ber-skin/animasi masuk roadmap).
 - Vertex paint per-vertex (ketajaman warna mengikuti kepadatan mesh);
-  belum tekstur/UV, edit mode, render realistis.
+  belum tekstur/UV atau edit mode. Render adalah real-time ringan
+  (bukan path tracing ala Cycles): bayangan blob sederhana, belum
+  bayangan dari cahaya, refleksi lingkungan, atau depth of field.
+  PNG hasil ekspor tanpa kompresi DEFLATE (file lebih besar dari PNG
+  biasa) dan dibatasi 1280 px sisi terpanjang.
   Detail- adalah penggabungan vertex grid kasar, bukan multires
   sejati: naik-turun Detail tidak mengembalikan bentuk persis.
   Tampilan material adalah preset shading, bukan shader node.
@@ -160,11 +174,14 @@ dan brush. Clean-room: tidak ada kode, aset, atau ikon mereka yang disalin.
   jalan), decimation grid, raycast,
   brush sculpt (Draw/Smooth/Grab/Inflate/Flatten/Crease/Pinch/Clay/
   Snake Hook) + Symmetry X + Mask + Vertex Paint per-vertex, undo,
-  ekspor OBJ (termasuk vertex color)/STL/glTF (COLOR_0), impor OBJ,
+  ekspor OBJ (termasuk vertex color)/STL/glTF (COLOR_0)/PNG
+  (encoder RGBA manual), impor OBJ,
   simpan/buka proyek (file lama tanpa warna/mask/cat/rig/animasi tetap terbaca).
   Murni Rust, tanpa dependensi grafis/Android.
 - `crates/app` (`taliat3d-app`) — aplikasi wgpu + winit + egui;
-  `android_main` via android-activity (GameActivity), desktop untuk dev.
+  mode Render (cahaya 3 titik, latar gradien, blob shadow, grading
+  di shader, ekspor PNG offscreen); `android_main` via
+  android-activity (GameActivity), desktop untuk dev.
 - `android/` — wrapper Gradle minimal (package
   `com.pedjoeangsolo.taliat3d`, minSdk 26, targetSdk 35) membungkus
   `libtaliat3d_app.so` hasil cargo-ndk; ikon launcher (mipmap +
@@ -172,7 +189,7 @@ dan brush. Clean-room: tidak ada kode, aset, atau ikon mereka yang disalin.
 - `crates/ffi` (`taliat3d-ffi`) + `android-kotlin/` — **spike kulit
   Kotlin** (inti Rust + kulit Kotlin tipis, egui sementara): API kasar
   ber-batch bebas egui + JNI `NativeBridge` + panel native sederhana
-  dengan viewport placeholder. Terpisah dari aplikasi v0.9 yang jalan
+  dengan viewport placeholder. Terpisah dari aplikasi v1.0 yang jalan
   (applicationId `...taliat3d.spike`); rencana dan checklist paritas
   di `docs/arsitektur-kotlin.md`.
 - `assets/logo.png` — logo proyek (kubus tanah liat oranye).
@@ -193,7 +210,7 @@ menjalankan smoke test emulator (install, launch, tap/swipe, screenshot,
 logcat) sebagai job terpisah `continue-on-error` — GPU runner bisa tidak
 mendukung wgpu, jadi kegagalan emulator bukan bukti aplikasi rusak di HP.
 
-## Roadmap (di luar v0.9)
+## Roadmap (di luar v1.0)
 
 - Gizmo transform sentuh penuh (ring bisa diseret, kubus skala)
 - Voxel remesh / subdivisi adaptif
@@ -203,7 +220,6 @@ mendukung wgpu, jadi kegagalan emulator bukan bukti aplikasi rusak di HP.
 - Material lebih kaya, tekstur/UV
 - Edit mode vertex/edge/face
 - Ekspor glTF ber-skin + animasi, kurva easing, weight paint manual, IK
-- Render real-time + compositing ringan
 
 ## Lisensi
 
