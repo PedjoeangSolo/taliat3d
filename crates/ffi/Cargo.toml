@@ -1,0 +1,17 @@
+[package]
+name = "taliat3d-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Jembatan FFI/JNI Taliat3D: API kasar ber-batch di atas core untuk kulit Kotlin. Tanpa egui/wgpu."
+
+[lib]
+name = "taliat3d_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+taliat3d-core = { path = "../core" }
+# JNI manual tanpa crate berarti menyalin indeks tabel fungsi JNI dengan
+# tangan (rawan salah diam-diam); crate jni adalah cara standar dan tipis.
+jni = "=0.21.1"
