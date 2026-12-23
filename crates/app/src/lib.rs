@@ -170,6 +170,23 @@ fn panel_layout(screen_height: f32, bottom_open: bool) -> PanelLayout {
     }
 }
 
+/// Rect overlay menu File (v1.2): jendela melayang di bawah bar atas,
+/// bukan lagi baris di dalam panel atas. Dulu menu dirender di dalam
+/// ScrollArea horizontal + horizontal_wrapped di panel atas yang
+/// tingginya dibatasi panel_layout, sehingga tombol-tombolnya lari ke
+/// kanan/bawah lipatan scroll dan tap "File" terasa tidak membuka
+/// apa-apa. Overlay ini selalu utuh di dalam layar: lebar maks 380dp
+/// dengan margin 8dp, mulai di bawah inset status bar (28) + baris
+/// mode (36) + status, dan berhenti sebelum header panel bawah.
+fn file_menu_rect(screen: egui::Rect) -> egui::Rect {
+    let width = (screen.width() - 16.0).clamp(160.0, 380.0);
+    let x = screen.center().x - width / 2.0;
+    let y = screen.top() + 88.0;
+    // Sisakan 64dp untuk header panel bawah di dasar layar.
+    let max_height = (screen.bottom() - 64.0 - y).max(120.0);
+    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, max_height))
+}
+
 /// Titik piksel fisik berada di rect viewport (points egui)?
 fn point_in_viewport(pos_px: (f32, f32), viewport: egui::Rect, pixels_per_point: f32) -> bool {
     let ppp = pixels_per_point.max(0.01);
@@ -1576,6 +1593,41 @@ impl App {
 
 /// UI egui. Mengembalikan true bila scene berubah (buffer perlu dibangun ulang).
 #[allow(clippy::too_many_arguments)]
+/// Lebar rel slider agar label + rel + kotak nilai muat dalam lebar
+/// yang tersedia (tidak terpotong kanan di layar sempit).
+fn slider_rail_width(available: f32, label_width: f32) -> f32 {
+    // Kotak nilai (~48) + jarak antar elemen (~12).
+    (available - label_width - 60.0).max(72.0)
+}
+
+/// Satu slider per baris, full width (v1.2). Dulu tiga slider sumbu
+/// X/Y/Z dijejer dalam satu baris horizontal dengan slider_width
+/// default egui (100dp) sehingga di layar 393dp slider ketiga
+/// terpotong keluar kanan; handle-nya juga raksasa (diameter 36dp)
+/// karena thickness slider mengikuti interact_size.y global 36dp
+/// yang diset untuk target sentuh tombol. Di sini label tetap di
+/// kiri, rel mengisi sisa lebar, dan interact_size.y lokal 28dp
+/// membuat handle wajar sementara baris tetap mudah disentuh.
+fn slider_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+) -> egui::Response {
+    const LABEL_W: f32 = 104.0;
+    let mut response = None;
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [LABEL_W, 28.0],
+            egui::Label::new(label).truncate(),
+        );
+        ui.spacing_mut().slider_width = slider_rail_width(ui.available_width(), 0.0);
+        ui.spacing_mut().interact_size.y = 28.0;
+        response = Some(ui.add(egui::Slider::new(value, range)));
+    });
+    response.expect("slider_row selalu merender slider")
+}
+
 fn ui(
     ctx: &egui::Context,
     scene: &mut Scene,
@@ -1604,7 +1656,7 @@ fn ui(
     file_open: &mut bool,
 ) -> (bool, egui::Rect) {
     let mut changed = false;
-    // v1.1: tombol lebih kecil tapi target sentuh tetap >= 36dp,
+    // v1.1/v1.2: tombol lebih kecil tapi target sentuh tetap >= 36dp,
     // font ringkas, panel dibatasi anggaran tinggi (panel_layout).
     let layout = panel_layout(ctx.screen_rect().height(), *panel_bottom_open);
     ctx.style_mut(|style| {
@@ -1663,77 +1715,6 @@ fn ui(
                                 }
                             });
                         });
-                    // Menu File terlipat: ekspor/impor/slot/simpan/buka.
-                    if *file_open {
-                        egui::ScrollArea::horizontal()
-                            .id_salt("file-scroll")
-                            .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-            if ui.button("Ekspor OBJ").clicked() {
-                *status = match write_file("taliat3d.obj", &taliat3d_core::export_obj(scene)) {
-                    Ok(p) => format!("OBJ tersimpan: {}", p.display()),
-                    Err(e) => format!("Ekspor gagal: {e}"),
-                };
-            }
-            if ui.button("Ekspor STL").clicked() {
-                *status = match write_bytes("taliat3d.stl", &taliat3d_core::export_stl(scene)) {
-                    Ok(p) => format!("STL tersimpan: {}", p.display()),
-                    Err(e) => format!("Ekspor STL gagal: {e}"),
-                };
-            }
-            if ui.button("Ekspor glTF").clicked() {
-                *status = match write_file("taliat3d.gltf", &taliat3d_core::export_gltf(scene)) {
-                    Ok(p) => format!("glTF tersimpan: {}", p.display()),
-                    Err(e) => format!("Ekspor glTF gagal: {e}"),
-                };
-            }
-            if ui.button("Impor OBJ").clicked() {
-                match read_file("taliat3d.obj") {
-                    Ok((path, text)) => match taliat3d_core::import_obj(&text) {
-                        Ok(obj) => {
-                            history.push(scene);
-                            let name = obj.name.clone();
-                            scene.add_imported(obj);
-                            changed = true;
-                            *status = format!("OBJ diimpor sebagai {name}: {}", path.display());
-                        }
-                        Err(e) => *status = format!("File OBJ rusak: {e}"),
-                    },
-                    Err(e) => *status = format!("Impor gagal: {e}"),
-                }
-            }
-            ui.label("Slot:");
-            for n in 1..=3 {
-                ui.selectable_value(slot, n, n.to_string());
-            }
-            if ui.button("Simpan").clicked() {
-                *status = match write_file(
-                    &project_file_name(*slot),
-                    &taliat3d_core::save_project(scene),
-                ) {
-                    Ok(p) => format!("Slot {} tersimpan: {}", slot, p.display()),
-                    Err(e) => format!("Simpan slot {} gagal: {e}", slot),
-                };
-            }
-            if ui.button("Buka").clicked() {
-                match read_file(&project_file_name(*slot)) {
-                    Ok((path, text)) => match taliat3d_core::load_project(&text) {
-                        Ok(loaded) => {
-                            history.push(scene);
-                            *scene = loaded;
-                            *anim_playing = false;
-                            *anim_frame = 0.0;
-                            changed = true;
-                            *status = format!("Slot {} dibuka: {}", slot, path.display());
-                        }
-                        Err(e) => *status = format!("File proyek rusak: {e}"),
-                    },
-                    Err(e) => *status = format!("Buka slot {} gagal: {e}", slot),
-                }
-            }
-                                });
-                            });
-                    }
                     // Status kecil satu baris terpotong.
                     ui.add(
                         egui::Label::new(
@@ -1743,6 +1724,164 @@ fn ui(
                     );
                 });
         });
+
+    // Menu File sebagai overlay melayang (v1.2): selalu terlihat utuh
+    // saat dibuka, tombol besar >= 44dp, tidak tertutup panel mana pun.
+    if *file_open {
+        let menu_rect = file_menu_rect(ctx.screen_rect());
+        egui::Window::new("File")
+            .id(egui::Id::new("menu-file"))
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .order(egui::Order::Foreground)
+            .fixed_pos(menu_rect.min)
+            .fixed_size(menu_rect.size())
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("menu-file-scroll")
+                    .max_height(menu_rect.height())
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.heading("File");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_sized([72.0, 44.0], egui::Button::new("Tutup"))
+                                        .clicked()
+                                    {
+                                        *file_open = false;
+                                    }
+                                },
+                            );
+                        });
+                        ui.separator();
+                        // Dua kolom tombol besar; lebar mengikuti jendela.
+                        let col = (ui.available_width() - 4.0) / 2.0;
+                        let big = |label: &str| {
+                            egui::Button::new(egui::RichText::new(label).size(15.0))
+                        };
+                        ui.horizontal(|ui| {
+                            if ui.add_sized([col, 48.0], big("Ekspor OBJ")).clicked() {
+                                *status = match write_file(
+                                    "taliat3d.obj",
+                                    &taliat3d_core::export_obj(scene),
+                                ) {
+                                    Ok(p) => format!("OBJ tersimpan: {}", p.display()),
+                                    Err(e) => format!("Ekspor gagal: {e}"),
+                                };
+                            }
+                            if ui.add_sized([col, 48.0], big("Ekspor STL")).clicked() {
+                                *status = match write_bytes(
+                                    "taliat3d.stl",
+                                    &taliat3d_core::export_stl(scene),
+                                ) {
+                                    Ok(p) => format!("STL tersimpan: {}", p.display()),
+                                    Err(e) => format!("Ekspor STL gagal: {e}"),
+                                };
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.add_sized([col, 48.0], big("Ekspor glTF")).clicked() {
+                                *status = match write_file(
+                                    "taliat3d.gltf",
+                                    &taliat3d_core::export_gltf(scene),
+                                ) {
+                                    Ok(p) => format!("glTF tersimpan: {}", p.display()),
+                                    Err(e) => format!("Ekspor glTF gagal: {e}"),
+                                };
+                            }
+                            if ui.add_sized([col, 48.0], big("Impor OBJ")).clicked() {
+                                match read_file("taliat3d.obj") {
+                                    Ok((path, text)) => {
+                                        match taliat3d_core::import_obj(&text) {
+                                            Ok(obj) => {
+                                                history.push(scene);
+                                                let name = obj.name.clone();
+                                                scene.add_imported(obj);
+                                                changed = true;
+                                                *status = format!(
+                                                    "OBJ diimpor sebagai {name}: {}",
+                                                    path.display()
+                                                );
+                                            }
+                                            Err(e) => {
+                                                *status = format!("File OBJ rusak: {e}")
+                                            }
+                                        }
+                                    }
+                                    Err(e) => *status = format!("Impor gagal: {e}"),
+                                }
+                            }
+                        });
+                        ui.separator();
+                        ui.label("Slot proyek:");
+                        ui.horizontal(|ui| {
+                            let slot_w = (ui.available_width() - 8.0) / 3.0;
+                            for n in 1..=3 {
+                                if ui
+                                    .add_sized(
+                                        [slot_w, 44.0],
+                                        egui::Button::new(
+                                            egui::RichText::new(n.to_string()).size(15.0),
+                                        )
+                                        .selected(*slot == n),
+                                    )
+                                    .clicked()
+                                {
+                                    *slot = n;
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.add_sized([col, 48.0], big("Simpan")).clicked() {
+                                *status = match write_file(
+                                    &project_file_name(*slot),
+                                    &taliat3d_core::save_project(scene),
+                                ) {
+                                    Ok(p) => {
+                                        format!("Slot {} tersimpan: {}", slot, p.display())
+                                    }
+                                    Err(e) => format!("Simpan slot {} gagal: {e}", slot),
+                                };
+                            }
+                            if ui.add_sized([col, 48.0], big("Buka")).clicked() {
+                                match read_file(&project_file_name(*slot)) {
+                                    Ok((path, text)) => {
+                                        match taliat3d_core::load_project(&text) {
+                                            Ok(loaded) => {
+                                                history.push(scene);
+                                                *scene = loaded;
+                                                *anim_playing = false;
+                                                *anim_frame = 0.0;
+                                                changed = true;
+                                                *status = format!(
+                                                    "Slot {} dibuka: {}",
+                                                    slot,
+                                                    path.display()
+                                                );
+                                            }
+                                            Err(e) => {
+                                                *status =
+                                                    format!("File proyek rusak: {e}")
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        *status = format!("Buka slot {} gagal: {e}", slot)
+                                    }
+                                }
+                            }
+                        });
+                        ui.separator();
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&*status).small()).wrap(),
+                        );
+                    });
+            });
+    }
 
     egui::TopBottomPanel::bottom("bawah")
         .resizable(false)
@@ -1777,7 +1916,17 @@ fn ui(
                 egui::ScrollArea::vertical()
                     .id_salt("bawah-scroll")
                     .max_height(layout.bottom_scroll_max)
+                    // Tanpa auto_shrink: lebar isi = lebar panel,
+                    // bukan lebar baris terlebar (yang dulu membuat
+                    // isi lebih lebar dari layar dan terpotong kanan),
+                    // dan tinggi area scroll tetap sehingga isi yang
+                    // lebih panjang benar-benar bisa digulir.
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                    )
                     .show(ui, |ui| {
+                        ui.set_max_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             if ui.button("+ Sphere").clicked() {
                 history.push(scene);
@@ -2049,18 +2198,16 @@ fn ui(
                         }
                     }
                 });
-                ui.spacing_mut().slider_width = (ui.available_width() - 150.0).max(100.0);
-                ui.add(egui::Slider::new(brush_radius, 0.05..=1.2).text("Ukuran brush"));
-                ui.add(egui::Slider::new(brush_strength, 0.02..=1.0).text("Kekuatan"));
+                slider_row(ui, "Ukuran brush", brush_radius, 0.05..=1.2);
+                slider_row(ui, "Kekuatan", brush_strength, 0.02..=1.0);
             }
             Mode::Paint => {
                 ui.horizontal_wrapped(|ui| {
                     ui.checkbox(symmetry_x, "Symmetry X");
                     ui.label("usap permukaan untuk mewarnai; warna dari baris Warna");
                 });
-                ui.spacing_mut().slider_width = (ui.available_width() - 150.0).max(100.0);
-                ui.add(egui::Slider::new(brush_radius, 0.05..=1.2).text("Ukuran brush"));
-                ui.add(egui::Slider::new(brush_strength, 0.02..=1.0).text("Kekuatan cat"));
+                slider_row(ui, "Ukuran brush", brush_radius, 0.05..=1.2);
+                slider_row(ui, "Kekuatan cat", brush_strength, 0.02..=1.0);
             }
             Mode::Object => {
                 ui.horizontal_wrapped(|ui| {
@@ -2083,24 +2230,23 @@ fn ui(
                 );
                 let mut drag_started = false;
                 let mut edited = false;
+                // Satu slider per baris (Geser X, Geser Y, ...): tiga
+                // slider sebaris tidak muat di layar portrait sempit.
                 for (label, values, range) in [
                     ("Geser", &mut pos, -3.0..=3.0),
                     ("Putar°", &mut rot_deg, -180.0..=180.0),
                     ("Skala", &mut scale, 0.1..=3.0),
                 ] {
-                    ui.horizontal(|ui| {
-                        ui.label(label);
-                        for axis in ["X", "Y", "Z"] {
-                            let i = ["X", "Y", "Z"].iter().position(|a| *a == axis).unwrap();
-                            let r = ui.add(
-                                egui::Slider::new(&mut values[i], range.clone())
-                                    .text(axis)
-                                    .show_value(false),
-                            );
-                            drag_started |= r.drag_started();
-                            edited |= r.changed();
-                        }
-                    });
+                    for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                        let r = slider_row(
+                            ui,
+                            &format!("{label} {axis}"),
+                            &mut values[i],
+                            range.clone(),
+                        );
+                        drag_started |= r.drag_started();
+                        edited |= r.changed();
+                    }
                 }
                 if drag_started {
                     history.push(scene);
@@ -2157,18 +2303,16 @@ fn ui(
                     };
                     let mut drag_started = false;
                     let mut edited = false;
-                    ui.horizontal(|ui| {
-                        ui.label("Putar°");
-                        for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
-                            let r = ui.add(
-                                egui::Slider::new(&mut rot_deg[i], -180.0..=180.0)
-                                    .text(*axis)
-                                    .show_value(false),
-                            );
-                            drag_started |= r.drag_started();
-                            edited |= r.changed();
-                        }
-                    });
+                    for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                        let r = slider_row(
+                            ui,
+                            &format!("Putar° {axis}"),
+                            &mut rot_deg[i],
+                            -180.0..=180.0,
+                        );
+                        drag_started |= r.drag_started();
+                        edited |= r.changed();
+                    }
                     if drag_started {
                         history.push(scene);
                     }
@@ -2219,14 +2363,11 @@ fn ui(
                     if *anim_frame > duration {
                         *anim_frame = duration;
                     }
-                    ui.horizontal(|ui| {
-                        ui.label("Animasi");
-                        let r = ui.add(
-                            egui::Slider::new(anim_frame, 0.0..=duration)
-                                .step_by(1.0)
-                                .text("frame"),
-                        );
+                    {
+                        let r = slider_row(ui, "Animasi frame", anim_frame, 0.0..=duration);
                         if r.changed() {
+                            // Frame selalu bilangan bulat (pengganti step_by).
+                            *anim_frame = anim_frame.round();
                             *anim_playing = false;
                             if scene.animation.is_some()
                                 && scene.apply_animation(*anim_frame)
@@ -2234,7 +2375,7 @@ fn ui(
                                 changed = true;
                             }
                         }
-                    });
+                    }
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Rekam Keyframe").clicked() {
                             let before = scene.clone();
@@ -2360,15 +2501,14 @@ fn ui(
                     );
                     ui.label("satu jari orbit; hasil tanpa grid/panel");
                 });
-                ui.spacing_mut().slider_width = (ui.available_width() - 170.0).max(100.0);
-                ui.add(egui::Slider::new(&mut render.key, 0.0..=2.0).text("Cahaya key"));
-                ui.add(egui::Slider::new(&mut render.fill, 0.0..=1.5).text("Cahaya fill"));
-                ui.add(egui::Slider::new(&mut render.rim, 0.0..=2.0).text("Cahaya rim"));
-                ui.add(egui::Slider::new(&mut render.shadow, 0.0..=1.0).text("Bayangan lantai"));
-                ui.add(egui::Slider::new(&mut render.exposure, 0.3..=2.0).text("Exposure"));
-                ui.add(egui::Slider::new(&mut render.contrast, 0.5..=1.8).text("Kontras"));
-                ui.add(egui::Slider::new(&mut render.saturation, 0.0..=2.0).text("Saturasi"));
-                ui.add(egui::Slider::new(&mut render.vignette, 0.0..=1.0).text("Vignette"));
+                slider_row(ui, "Cahaya key", &mut render.key, 0.0..=2.0);
+                slider_row(ui, "Cahaya fill", &mut render.fill, 0.0..=1.5);
+                slider_row(ui, "Cahaya rim", &mut render.rim, 0.0..=2.0);
+                slider_row(ui, "Bayangan lantai", &mut render.shadow, 0.0..=1.0);
+                slider_row(ui, "Exposure", &mut render.exposure, 0.3..=2.0);
+                slider_row(ui, "Kontras", &mut render.contrast, 0.5..=1.8);
+                slider_row(ui, "Saturasi", &mut render.saturation, 0.0..=2.0);
+                slider_row(ui, "Vignette", &mut render.vignette, 0.0..=1.0);
             }
         }
         // Inset aman gesture bar Android di bawah panel.
@@ -3326,6 +3466,49 @@ mod tests {
         assert!((layout.bottom_max - 392.85).abs() < 0.01);
         assert!((layout.top_max - 130.95).abs() < 0.01);
         assert!((layout.viewport_min - 349.2).abs() < 0.01);
+    }
+
+    #[test]
+    fn file_menu_overlay_always_visible_on_screen() {
+        // Portrait HP (393x873), landscape pendek, dan layar sempit:
+        // overlay menu File harus utuh di dalam layar, di bawah bar
+        // atas (inset 28 + baris mode 36), dan tidak menutupi header
+        // panel bawah di dasar layar.
+        for (w, h) in [(393.0, 873.0), (873.0, 393.0), (320.0, 568.0), (1080.0, 800.0)] {
+            let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h));
+            let menu = file_menu_rect(screen);
+            assert!(menu.left() >= screen.left() + 7.0, "{w}x{h} {menu:?}");
+            assert!(menu.right() <= screen.right() - 7.0, "{w}x{h} {menu:?}");
+            assert!(menu.top() >= 28.0 + 36.0, "{w}x{h} {menu:?}");
+            assert!(menu.bottom() <= screen.bottom() - 64.0 + 0.01 || h < 300.0, "{w}x{h} {menu:?}");
+            assert!(menu.width() >= 160.0 && menu.width() <= 380.0, "{w}x{h} {menu:?}");
+            // Cukup tinggi untuk tombol-tombol besar tanpa scroll di HP.
+            if h >= 568.0 {
+                assert!(menu.height() >= 360.0, "{w}x{h} {menu:?}");
+            }
+        }
+        // Angka konkret portrait Pova 7: lebar penuh minus margin.
+        let menu = file_menu_rect(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(393.0, 873.0),
+        ));
+        assert!((menu.width() - 377.0).abs() < 0.01, "{menu:?}");
+        assert!((menu.top() - 88.0).abs() < 0.01, "{menu:?}");
+    }
+
+    #[test]
+    fn slider_rows_fit_narrow_portrait_width() {
+        // Layar portrait 393dp, panel dengan margin: label 104 +
+        // rel + kotak nilai/jarak 60 harus muat tanpa potong kanan.
+        for available in [393.0, 360.0, 320.0] {
+            let rail = slider_rail_width(available - 104.0, 0.0);
+            assert!(104.0 + rail + 60.0 <= available + 0.01, "{available} {rail}");
+            assert!(rail >= 72.0, "{available} {rail}");
+        }
+        // Angka konkret: sisa setelah label di 393dp.
+        assert!((slider_rail_width(393.0 - 104.0, 0.0) - 229.0).abs() < 0.01);
+        // Layar sangat sempit: rel minimum tetap bisa disentuh.
+        assert_eq!(slider_rail_width(50.0, 0.0), 72.0);
     }
 
     #[test]
