@@ -19,11 +19,39 @@ pub struct Vertex {
 pub struct Mesh {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
+    /// Mask sculpt per-vertex 0..1 (1 = terlindungi penuh dari brush).
+    /// Kosong = belum ada mask (lazy, hemat memori/file); bila terisi
+    /// panjangnya harus sama dengan `vertices`.
+    pub mask: Vec<f32>,
 }
 
 impl Mesh {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Nilai mask vertex `i` (0 bila mask belum dibuat).
+    pub fn mask_at(&self, i: usize) -> f32 {
+        self.mask.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0)
+    }
+
+    /// Pastikan vec mask ada sepanjang vertices (diisi 0).
+    pub fn ensure_mask(&mut self) {
+        if self.mask.len() != self.vertices.len() {
+            self.mask.resize(self.vertices.len(), 0.0);
+        }
+    }
+
+    /// Hapus semua mask. True bila memang ada mask yang terhapus.
+    pub fn clear_mask(&mut self) -> bool {
+        let had = self.mask.iter().any(|&m| m > 0.0);
+        self.mask.clear();
+        had
+    }
+
+    /// Jumlah vertex dengan mask > 0.
+    pub fn masked_count(&self) -> usize {
+        self.mask.iter().filter(|&&m| m > 0.0).count()
     }
 
     /// Jumlah segitiga.
@@ -573,7 +601,13 @@ impl Scene {
             base + edges.binary_search(&key).unwrap() as u32
         };
         let mut vertices = mesh.vertices.clone();
+        // Mask titik tengah = rata-rata mask kedua ujung (tetap kosong
+        // bila mesh belum punya mask).
+        let mut mask = mesh.mask.clone();
         for &(a, b) in &edges {
+            if !mask.is_empty() {
+                mask.push((mesh.mask_at(a as usize) + mesh.mask_at(b as usize)) * 0.5);
+            }
             let (va, vb) = (mesh.vertices[a as usize], mesh.vertices[b as usize]);
             vertices.push(Vertex {
                 position: scale_vec(add(va.position, vb.position), 0.5),
@@ -588,8 +622,157 @@ impl Scene {
         }
         mesh.vertices = vertices;
         mesh.indices = indices;
+        mesh.mask = mask;
         mesh.recompute_normals();
         Ok(total)
+    }
+
+    /// Remesh sederhana objek aktif: subdivisi sekali (bila hasil masih
+    /// di bawah MAX_SUBDIVIDE_VERTICES) lalu penghalusan Taubin terbatas
+    /// (lambda/mu bergantian, nyaris tanpa penyusutan volume) supaya
+    /// topologi lebih rata untuk sculpt berikutnya. Ini BUKAN voxel
+    /// remesh: bentuk asal dipertahankan, tidak menutup lubang dan tidak
+    /// menyatukan permukaan yang bersinggungan. Bila subdivisi sudah
+    /// mentok batas, hanya penghalusan yang jalan. Vertex termask dan
+    /// tepi terbuka (boundary) tidak digerakkan penghalusan.
+    /// Mengembalikan total vertex sesudahnya.
+    pub fn remesh_active(&mut self) -> Result<usize, String> {
+        if self.active >= self.objects.len() {
+            return Err("Remesh ditolak: tidak ada objek aktif.".into());
+        }
+        if self.objects[self.active].mesh.vertices.is_empty() {
+            return Err("Remesh ditolak: mesh kosong.".into());
+        }
+        // Err subdivisi (melebihi batas) bukan kegagalan remesh:
+        // mesh yang sudah padat cukup dihaluskan saja.
+        let _ = self.subdivide_active();
+        let mesh = &mut self.objects[self.active].mesh;
+        smooth_taubin(mesh, 4);
+        mesh.recompute_normals();
+        Ok(mesh.vertices.len())
+    }
+
+    /// Gabung SEMUA objek jadi satu mesh: transform tiap objek diterapkan
+    /// ke vertex (objek hasil di titik asal, tanpa rotasi/skala), nama dan
+    /// warna mengikuti objek aktif, mask tiap objek ikut terbawa.
+    /// False bila objek kurang dari dua. Bisa di-undo lewat History.
+    pub fn join_all(&mut self) -> bool {
+        if self.objects.len() < 2 || self.active >= self.objects.len() {
+            return false;
+        }
+        let active = &self.objects[self.active];
+        let (name, color) = (active.name.clone(), active.color);
+        let mut mesh = Mesh::new();
+        for obj in &self.objects {
+            let base = mesh.vertices.len() as u32;
+            for (i, v) in obj.mesh.vertices.iter().enumerate() {
+                // Normal dunia pendekatan: skala lalu rotasi, normalisasi.
+                let scaled = [
+                    v.normal[0] * obj.scale[0],
+                    v.normal[1] * obj.scale[1],
+                    v.normal[2] * obj.scale[2],
+                ];
+                mesh.vertices.push(Vertex {
+                    position: transform_point(obj, v.position),
+                    normal: normalize(rotate(scaled, obj.rotation)),
+                });
+                mesh.mask.push(obj.mesh.mask_at(i));
+            }
+            mesh.indices
+                .extend(obj.mesh.indices.iter().map(|&i| i + base));
+        }
+        if mesh.mask.iter().all(|&m| m == 0.0) {
+            mesh.mask.clear(); // tetap lazy bila tidak ada mask sama sekali
+        }
+        let mut joined = Object::new(name, mesh);
+        joined.color = color;
+        self.objects = vec![joined];
+        self.active = 0;
+        true
+    }
+}
+
+/// Penghalusan Taubin: pasangan langkah lambda positif / mu negatif
+/// sedikit lebih besar, menghaluskan tanpa menyusutkan volume seperti
+/// Laplacian biasa. Vertex berposisi sama (seam cube/sphere yang
+/// diduplikat) digerakkan serempak supaya permukaan tidak retak;
+/// vertex tepi terbuka dan termask penuh dipaku.
+fn smooth_taubin(mesh: &mut Mesh, pairs: usize) {
+    use std::collections::HashMap;
+    // Kelompokkan vertex berposisi (nyaris) sama.
+    let mut canon_of: Vec<usize> = Vec::with_capacity(mesh.vertices.len());
+    let mut canon_pos: Vec<Vec3> = Vec::new();
+    let mut by_pos: HashMap<(i64, i64, i64), usize> = HashMap::new();
+    for v in &mesh.vertices {
+        let key = (
+            (v.position[0] * 100_000.0).round() as i64,
+            (v.position[1] * 100_000.0).round() as i64,
+            (v.position[2] * 100_000.0).round() as i64,
+        );
+        let id = *by_pos.entry(key).or_insert_with(|| {
+            canon_pos.push(v.position);
+            canon_pos.len() - 1
+        });
+        canon_of.push(id);
+    }
+    // Edge unik antar-kelompok + deteksi tepi terbuka (edge dipakai
+    // satu segitiga saja) dari edge vertex aslinya.
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    let mut raw_edges: Vec<(u32, u32)> = Vec::new();
+    for tri in mesh.indices.chunks_exact(3) {
+        for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            raw_edges.push(if a < b { (a, b) } else { (b, a) });
+            let (ca, cb) = (canon_of[a as usize], canon_of[b as usize]);
+            if ca != cb {
+                edges.push(if ca < cb { (ca, cb) } else { (cb, ca) });
+            }
+        }
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    raw_edges.sort_unstable();
+    let mut pinned = vec![false; canon_pos.len()];
+    let mut run = 0;
+    while run < raw_edges.len() {
+        let mut end = run + 1;
+        while end < raw_edges.len() && raw_edges[end] == raw_edges[run] {
+            end += 1;
+        }
+        if end - run == 1 {
+            pinned[canon_of[raw_edges[run].0 as usize]] = true;
+            pinned[canon_of[raw_edges[run].1 as usize]] = true;
+        }
+        run = end;
+    }
+    // Faktor bebas per kelompok dari mask terbesar anggotanya.
+    let mut free = vec![1.0f32; canon_pos.len()];
+    for (i, &c) in canon_of.iter().enumerate() {
+        free[c] = free[c].min(1.0 - mesh.mask_at(i));
+    }
+    for _ in 0..pairs {
+        for factor in [0.5f32, -0.53] {
+            let mut sums = vec![[0.0f32; 3]; canon_pos.len()];
+            let mut counts = vec![0u32; canon_pos.len()];
+            for &(a, b) in &edges {
+                sums[a] = add(sums[a], canon_pos[b]);
+                counts[a] += 1;
+                sums[b] = add(sums[b], canon_pos[a]);
+                counts[b] += 1;
+            }
+            for c in 0..canon_pos.len() {
+                if pinned[c] || counts[c] == 0 || free[c] <= 0.0 {
+                    continue;
+                }
+                let avg = scale_vec(sums[c], 1.0 / counts[c] as f32);
+                canon_pos[c] = add(
+                    canon_pos[c],
+                    scale_vec(sub(avg, canon_pos[c]), factor * free[c]),
+                );
+            }
+        }
+    }
+    for (v, &c) in mesh.vertices.iter_mut().zip(&canon_of) {
+        v.position = canon_pos[c];
     }
 }
 
@@ -603,6 +786,7 @@ pub enum Brush {
     Crease,
     Pinch,
     Clay,
+    SnakeHook,
 }
 
 /// Raycast segitiga dua sisi (Möller–Trumbore). Mengembalikan
@@ -671,6 +855,13 @@ fn brush_normal(mesh: &Mesh, center: Vec3, radius: f32) -> Vec3 {
 /// Clay: bangun lapisan rata setinggi radius * 0.3 * strength di atas
 /// bidang singgung di `center`; vertex yang sudah setinggi itu tidak
 /// naik lagi, jadi stroke berulang tidak menumpuk tanpa batas.
+/// SnakeHook: tarik vertex mengikuti `grab_delta` seperti Grab, tapi
+/// falloff dipertajam (pangkat 2 - strength, strength 0..1): pusat
+/// mengikuti penuh, tepi nyaris diam, jadi permukaan memanjang seperti
+/// tentakel/ular mengikuti stroke. Pusat brush sebaiknya mengikuti
+/// titik sentuh tiap gerakan (bukan titik awal seperti Grab).
+/// Semua brush menghormati mask: vertex termask penuh (1) tidak bergerak,
+/// mask sebagian mengurangi gerakan sebanding (1 - mask).
 /// Normal dihitung ulang di akhir.
 pub fn sculpt(
     mesh: &mut Mesh,
@@ -683,12 +874,17 @@ pub fn sculpt(
     if radius <= 0.0 {
         return;
     }
+    // Faktor bebas per-vertex dari mask (snapshot: mask tidak berubah
+    // selama sculpt, tapi borrow mesh dipakai mutabel di bawah).
+    let free: Vec<f32> = (0..mesh.vertices.len())
+        .map(|i| 1.0 - mesh.mask_at(i))
+        .collect();
     match brush {
         Brush::Draw => {
             let dir = brush_normal(mesh, center, radius);
             if length(dir) > 0.0 {
-                for v in &mut mesh.vertices {
-                    let f = falloff(length(sub(v.position, center)), radius);
+                for (i, v) in mesh.vertices.iter_mut().enumerate() {
+                    let f = falloff(length(sub(v.position, center)), radius) * free[i];
                     if f > 0.0 {
                         v.position = add(v.position, scale_vec(dir, strength * f));
                     }
@@ -696,8 +892,8 @@ pub fn sculpt(
             }
         }
         Brush::Inflate => {
-            for v in &mut mesh.vertices {
-                let f = falloff(length(sub(v.position, center)), radius);
+            for (i, v) in mesh.vertices.iter_mut().enumerate() {
+                let f = falloff(length(sub(v.position, center)), radius) * free[i];
                 if f > 0.0 {
                     v.position = add(v.position, scale_vec(v.normal, strength * f));
                 }
@@ -707,8 +903,8 @@ pub fn sculpt(
             let n = brush_normal(mesh, center, radius);
             if length(n) > 0.0 {
                 let strength = strength.clamp(0.0, 1.0);
-                for v in &mut mesh.vertices {
-                    let f = falloff(length(sub(v.position, center)), radius);
+                for (i, v) in mesh.vertices.iter_mut().enumerate() {
+                    let f = falloff(length(sub(v.position, center)), radius) * free[i];
                     if f > 0.0 {
                         // Jarak bertanda ke bidang singgung di center.
                         let d = dot(sub(v.position, center), n);
@@ -721,8 +917,8 @@ pub fn sculpt(
             let n = brush_normal(mesh, center, radius);
             if length(n) > 0.0 {
                 let strength = strength.clamp(0.0, 1.0);
-                for v in &mut mesh.vertices {
-                    let f = falloff(length(sub(v.position, center)), radius);
+                for (i, v) in mesh.vertices.iter_mut().enumerate() {
+                    let f = falloff(length(sub(v.position, center)), radius) * free[i];
                     if f > 0.0 {
                         // Tarik ke bidang singgung (d -> 0) sekaligus tekan
                         // ke dalam: pusat (f=1, d=0) tenggelam paling dalam,
@@ -738,8 +934,8 @@ pub fn sculpt(
             let n = brush_normal(mesh, center, radius);
             if length(n) > 0.0 {
                 let strength = strength.clamp(0.0, 1.0);
-                for v in &mut mesh.vertices {
-                    let f = falloff(length(sub(v.position, center)), radius);
+                for (i, v) in mesh.vertices.iter_mut().enumerate() {
+                    let f = falloff(length(sub(v.position, center)), radius) * free[i];
                     if f > 0.0 {
                         // Ke pusat brush, tapi hanya komponen bidang
                         // singgung: permukaan tidak ikut tenggelam/naik.
@@ -757,8 +953,8 @@ pub fn sculpt(
                 let strength = strength.clamp(0.0, 1.0);
                 // Tinggi lapisan target di atas bidang singgung.
                 let target = radius * 0.3 * strength;
-                for v in &mut mesh.vertices {
-                    let f = falloff(length(sub(v.position, center)), radius);
+                for (i, v) in mesh.vertices.iter_mut().enumerate() {
+                    let f = falloff(length(sub(v.position, center)), radius) * free[i];
                     if f > 0.0 {
                         let d = dot(sub(v.position, center), n);
                         if d < target {
@@ -770,8 +966,21 @@ pub fn sculpt(
             }
         }
         Brush::Grab => {
-            for v in &mut mesh.vertices {
-                let f = falloff(length(sub(v.position, center)), radius);
+            for (i, v) in mesh.vertices.iter_mut().enumerate() {
+                let f = falloff(length(sub(v.position, center)), radius) * free[i];
+                if f > 0.0 {
+                    v.position = add(v.position, scale_vec(grab_delta, f));
+                }
+            }
+        }
+        Brush::SnakeHook => {
+            // Kekuatan mengatur ketajaman falloff, bukan jarak: pusat
+            // selalu mengikuti delta penuh, strength besar = daerah
+            // tertarik lebih lebar.
+            let exponent = 2.0 - strength.clamp(0.0, 1.0);
+            for (i, v) in mesh.vertices.iter_mut().enumerate() {
+                let f = falloff(length(sub(v.position, center)), radius).powf(exponent)
+                    * free[i];
                 if f > 0.0 {
                     v.position = add(v.position, scale_vec(grab_delta, f));
                 }
@@ -794,7 +1003,7 @@ pub fn sculpt(
             }
             let strength = strength.clamp(0.0, 1.0);
             for (i, v) in mesh.vertices.iter_mut().enumerate() {
-                let f = falloff(length(sub(old[i], center)), radius);
+                let f = falloff(length(sub(old[i], center)), radius) * free[i];
                 if f > 0.0 && counts[i] > 0 {
                     let avg = scale_vec(sums[i], 1.0 / counts[i] as f32);
                     v.position = add(old[i], scale_vec(sub(avg, old[i]), strength * f));
@@ -843,6 +1052,23 @@ pub fn sculpt_mirrored_x(
         v.position = add(v.position, sub(m.position, *b));
     }
     mesh.recompute_normals();
+}
+
+/// Usap mask: naikkan mask vertex dalam radius sebesar
+/// falloff * strength (strength 0..1, dijepit hasil 0..1).
+/// Vertex termask terlindungi dari semua brush sculpt.
+pub fn paint_mask(mesh: &mut Mesh, center: Vec3, radius: f32, strength: f32) {
+    if radius <= 0.0 {
+        return;
+    }
+    mesh.ensure_mask();
+    let strength = strength.clamp(0.0, 1.0);
+    for (i, v) in mesh.vertices.iter().enumerate() {
+        let f = falloff(length(sub(v.position, center)), radius);
+        if f > 0.0 {
+            mesh.mask[i] = (mesh.mask[i] + f * strength).clamp(0.0, 1.0);
+        }
+    }
 }
 
 fn rot_x(p: Vec3, angle: f32) -> Vec3 {
@@ -1149,6 +1375,18 @@ pub fn save_project(scene: &Scene) -> String {
         ] {
             out.push_str(&format!("{label} {:?} {:?} {:?}\n", v[0], v[1], v[2]));
         }
+        // Mask opsional: hanya ditulis bila ada yang > 0, file lama
+        // tanpa baris ini tetap terbaca (tanpa mask).
+        if obj.mesh.masked_count() > 0 {
+            out.push_str(&format!("mask {}\n", obj.mesh.vertices.len()));
+            for chunk in (0..obj.mesh.vertices.len()).collect::<Vec<_>>().chunks(12) {
+                out.push_str("m");
+                for &i in chunk {
+                    out.push_str(&format!(" {:?}", obj.mesh.mask_at(i)));
+                }
+                out.push('\n');
+            }
+        }
         out.push_str(&format!("vertices {}\n", obj.mesh.vertices.len()));
         for v in &obj.mesh.vertices {
             let (p, n) = (v.position, v.normal);
@@ -1246,7 +1484,43 @@ pub fn load_project(text: &str) -> Result<Scene, String> {
             )
         };
 
+        // Baris mask opsional di antara color dan vertices.
+        let (mut mask, vertices_line) = if vertices_line.starts_with("mask") {
+            let mask_count = parse_usize(vertices_line, "mask")?;
+            if mask_count > MAX_VERTICES_PER_OBJECT {
+                return Err(format!("mask melebihi batas {MAX_VERTICES_PER_OBJECT}"));
+            }
+            let mut mask = Vec::with_capacity(mask_count);
+            while mask.len() < mask_count {
+                let line = next_line(&mut lines, "mask")?;
+                let rest = line
+                    .strip_prefix("m")
+                    .ok_or_else(|| format!("baris mask rusak: {line:?}"))?;
+                for token in rest.split_whitespace() {
+                    if mask.len() >= mask_count {
+                        return Err("mask tidak konsisten dengan vertices".into());
+                    }
+                    let value: f32 = token
+                        .parse()
+                        .map_err(|_| format!("baris mask rusak: {line:?}"))?;
+                    if !value.is_finite() {
+                        return Err(format!("baris mask rusak: {line:?}"));
+                    }
+                    mask.push(value.clamp(0.0, 1.0));
+                }
+            }
+            (mask, next_line(&mut lines, "vertices")?)
+        } else {
+            (Vec::new(), vertices_line)
+        };
+
         let vertex_count = parse_usize(vertices_line, "vertices")?;
+        if !mask.is_empty() && mask.len() != vertex_count {
+            return Err("mask tidak konsisten dengan vertices".into());
+        }
+        if mask.iter().all(|&m| m == 0.0) {
+            mask.clear();
+        }
         if vertex_count > MAX_VERTICES_PER_OBJECT {
             return Err(format!("vertex melebihi batas {MAX_VERTICES_PER_OBJECT}"));
         }
@@ -1298,7 +1572,11 @@ pub fn load_project(text: &str) -> Result<Scene, String> {
 
         objects.push(Object {
             name: name.to_string(),
-            mesh: Mesh { vertices, indices },
+            mesh: Mesh {
+                vertices,
+                indices,
+                mask,
+            },
             position,
             rotation,
             scale,
@@ -1410,6 +1688,7 @@ pub fn import_obj(text: &str) -> Result<Object, String> {
             })
             .collect(),
         indices,
+        mask: Vec::new(),
     };
     mesh.recompute_normals();
     let mut obj = Object::new(name.unwrap_or_else(|| "Impor".into()), mesh);
@@ -2274,5 +2553,150 @@ f -4//1 -2//1 -1//1
         // Kurung kurawal seimbang (JSON tidak terpotong).
         assert_eq!(gltf.matches('{').count(), gltf.matches('}').count());
         assert_eq!(gltf.matches('[').count(), gltf.matches(']').count());
+    }
+
+    #[test]
+    fn remesh_subdivides_smooths_without_cracks_or_shrink() {
+        let mut scene = Scene::new();
+        scene.objects[0].mesh = cube(2.0);
+        let total = scene.remesh_active().unwrap();
+        let mesh = &scene.objects[0].mesh;
+        // Cube 24 vertex + 30 edge unik (12 segitiga) sesudah subdivisi.
+        assert_eq!(total, mesh.vertices.len());
+        assert!(total > 24);
+        // Sudut cube membulat (tidak lagi di +-1 semua sumbu) tapi
+        // volume tidak menyusut parah: rentang tiap sumbu tetap > 1.7.
+        for axis in 0..3 {
+            let max = mesh
+                .vertices
+                .iter()
+                .map(|v| v.position[axis])
+                .fold(f32::MIN, f32::max);
+            let min = mesh
+                .vertices
+                .iter()
+                .map(|v| v.position[axis])
+                .fold(f32::MAX, f32::min);
+            assert!(max - min > 1.7, "sumbu {axis} menyusut: {}..{}", min, max);
+            assert!(max <= 1.001 && min >= -1.001);
+        }
+        // Tidak retak: vertex yang berposisi sama sebelum remesh tetap
+        // berposisi sama persis (digerakkan serempak).
+        let mut positions: Vec<Vec3> = mesh.vertices.iter().map(|v| v.position).collect();
+        positions.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        for pair in positions.windows(2) {
+            let d = length(sub(pair[0], pair[1]));
+            assert!(d == 0.0 || d > 1e-4, "celah seam kecil: {d}");
+        }
+        // Normal satuan sesudah remesh.
+        for v in &mesh.vertices {
+            assert_approx(length(v.normal), 1.0);
+        }
+    }
+
+    #[test]
+    fn remesh_at_limit_only_smooths_and_mask_pins() {
+        let mut scene = Scene::new();
+        // Mesh padat: subdivisi berikutnya pasti melewati batas.
+        scene.objects[0].mesh = uv_sphere(1.0, 400, 300);
+        let before = scene.objects[0].mesh.vertices.len();
+        paint_mask(&mut scene.objects[0].mesh, [0.0, 1.0, 0.0], 0.3, 1.0);
+        let pole_before = scene.objects[0].mesh.vertices[0].position;
+        let total = scene.remesh_active().unwrap();
+        assert_eq!(total, before, "di batas hanya smooth, tanpa subdivisi");
+        assert_eq!(scene.objects[0].mesh.vertices[0].position, pole_before);
+    }
+
+    #[test]
+    fn mask_protects_vertices_and_roundtrips_project() {
+        let mut scene = Scene::new();
+        let center = [0.0, 1.0, 0.0];
+        paint_mask(&mut scene.objects[0].mesh, center, 0.5, 1.0);
+        assert!(scene.objects[0].mesh.masked_count() > 0);
+        let masked_before: Vec<Vec3> = scene.objects[0].mesh
+            .vertices
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| scene.objects[0].mesh.mask_at(*i) >= 1.0)
+            .map(|(_, v)| v.position)
+            .collect();
+        assert!(!masked_before.is_empty());
+        sculpt(
+            &mut scene.objects[0].mesh,
+            center,
+            0.5,
+            0.5,
+            Brush::Draw,
+            [0.0; 3],
+        );
+        let masked_after: Vec<Vec3> = scene.objects[0].mesh
+            .vertices
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| scene.objects[0].mesh.mask_at(*i) >= 1.0)
+            .map(|(_, v)| v.position)
+            .collect();
+        assert_eq!(masked_before, masked_after, "vertex termask penuh bergerak");
+        // Mask ikut tersimpan dan terbaca lagi persis.
+        let loaded = load_project(&save_project(&scene)).unwrap();
+        assert_eq!(loaded.objects[0].mesh.mask, scene.objects[0].mesh.mask);
+        // File lama tanpa mask tetap terbaca tanpa mask.
+        let mut plain = Scene::new();
+        let text = save_project(&plain);
+        assert!(!text.contains("mask "));
+        assert!(load_project(&text).unwrap().objects[0].mesh.mask.is_empty());
+        // Hapus mask.
+        assert!(plain.objects[0].mesh.clear_mask() == false);
+        assert!(scene.objects[0].mesh.clear_mask());
+        assert_eq!(scene.objects[0].mesh.masked_count(), 0);
+    }
+
+    #[test]
+    fn sculpt_snake_hook_pulls_center_fully_edge_barely() {
+        let mut m = plane(2.0, 16);
+        let center = [0.0, 0.0, 0.0];
+        let before: Vec<Vec3> = m.vertices.iter().map(|v| v.position).collect();
+        sculpt(&mut m, center, 0.6, 0.5, Brush::SnakeHook, [0.0, 0.5, 0.0]);
+        let mut max_lift = 0.0f32;
+        for (v, b) in m.vertices.iter().zip(&before) {
+            let lift = v.position[1] - b[1];
+            max_lift = max_lift.max(lift);
+            // Vertex jauh di luar radius tidak bergerak.
+            if length(sub(*b, center)) > 0.6 {
+                assert_approx(lift, 0.0);
+            }
+        }
+        // Pusat mengikuti delta penuh (tentakel), bukan setengahnya.
+        assert!(max_lift > 0.45, "lift pusat {max_lift}");
+    }
+
+    #[test]
+    fn join_all_applies_transforms_keeps_active_color_and_mask() {
+        let mut scene = Scene::new();
+        scene.add_cube();
+        scene.objects[1].position = [3.0, 0.0, 0.0];
+        scene.objects[1].color = [1.0, 0.0, 0.0];
+        scene.active = 1;
+        paint_mask(&mut scene.objects[0].mesh, [0.0, 1.0, 0.0], 0.3, 1.0);
+        let total_vertices: usize =
+            scene.objects.iter().map(|o| o.mesh.vertices.len()).sum();
+        let total_indices: usize =
+            scene.objects.iter().map(|o| o.mesh.indices.len()).sum();
+        assert!(scene.join_all());
+        assert_eq!(scene.objects.len(), 1);
+        assert_eq!(scene.active, 0);
+        let obj = &scene.objects[0];
+        assert_eq!(obj.name, "Cube");
+        assert_eq!(obj.color, [1.0, 0.0, 0.0]);
+        assert_eq!(obj.position, [0.0; 3]);
+        assert_eq!(obj.mesh.vertices.len(), total_vertices);
+        assert_eq!(obj.mesh.indices.len(), total_indices);
+        assert!(obj.mesh.indices.iter().all(|&i| (i as usize) < total_vertices));
+        // Transform cube diterapkan: ada vertex di sekitar x=3.
+        assert!(obj.mesh.vertices.iter().any(|v| v.position[0] > 3.5));
+        // Mask sphere ikut terbawa.
+        assert!(obj.mesh.masked_count() > 0);
+        // Satu objek: join menolak.
+        assert!(!scene.join_all());
     }
 }
