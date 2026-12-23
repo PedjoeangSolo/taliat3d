@@ -280,6 +280,51 @@ pub fn plane(size: f32, segments: u32) -> Mesh {
     mesh
 }
 
+/// Torus berpusat di origin, cincin di bidang XZ (sumbu Y).
+/// `major_radius` jarak origin ke pusat tabung, `minor_radius` jari-jari
+/// tabung. Normal halus = arah dari pusat tabung ke vertex.
+/// Jahitan kedua arah diduplikat seperti sphere.
+pub fn torus(
+    major_radius: f32,
+    minor_radius: f32,
+    major_segments: u32,
+    minor_segments: u32,
+) -> Mesh {
+    assert!(major_segments >= 3, "major_segments minimal 3");
+    assert!(minor_segments >= 3, "minor_segments minimal 3");
+    let mut mesh = Mesh::new();
+    for i in 0..=major_segments {
+        let theta = std::f32::consts::TAU * i as f32 / major_segments as f32;
+        let (sin_t, cos_t) = theta.sin_cos();
+        let tube_center = [major_radius * cos_t, 0.0, major_radius * sin_t];
+        for j in 0..=minor_segments {
+            let phi = std::f32::consts::TAU * j as f32 / minor_segments as f32;
+            let (sin_p, cos_p) = phi.sin_cos();
+            // Arah keluar tabung: radial cincin * cos(phi) + Y * sin(phi).
+            let normal = [cos_t * cos_p, sin_p, sin_t * cos_p];
+            mesh.vertices.push(Vertex {
+                position: [
+                    tube_center[0] + minor_radius * normal[0],
+                    tube_center[1] + minor_radius * normal[1],
+                    tube_center[2] + minor_radius * normal[2],
+                ],
+                normal,
+            });
+        }
+    }
+    let cols = minor_segments + 1;
+    for i in 0..major_segments {
+        for j in 0..minor_segments {
+            let a = i * cols + j;
+            let b = a + cols;
+            // Winding berlawanan jarum jam dilihat dari luar tabung.
+            mesh.indices
+                .extend_from_slice(&[a, a + 1, b, a + 1, b + 1, b]);
+        }
+    }
+    mesh
+}
+
 pub fn dot(a: Vec3, b: Vec3) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -412,6 +457,10 @@ impl Scene {
 
     pub fn add_plane(&mut self) {
         self.add("Plane", plane(2.2, 16));
+    }
+
+    pub fn add_torus(&mut self) {
+        self.add("Torus", torus(0.75, 0.32, 40, 24));
     }
 
     /// Tambah mesh dari luar sebagai objek aktif.
@@ -552,6 +601,8 @@ pub enum Brush {
     Inflate,
     Flatten,
     Crease,
+    Pinch,
+    Clay,
 }
 
 /// Raycast segitiga dua sisi (Möller–Trumbore). Mengembalikan
@@ -615,6 +666,11 @@ fn brush_normal(mesh: &Mesh, center: Vec3, radius: f32) -> Vec3 {
 /// Crease: seperti Flatten, tapi sekaligus ditekan ke dalam sepanjang
 /// -normal rata-rata sedalam strength * radius * 0.2 di pusat brush,
 /// strength 0..1; hasilnya lekukan tajam di garis stroke.
+/// Pinch: tarik vertex ke arah pusat brush di bidang singgung
+/// (komponen normal dibuang), strength 0..1; mempertajam tepi/lekukan.
+/// Clay: bangun lapisan rata setinggi radius * 0.3 * strength di atas
+/// bidang singgung di `center`; vertex yang sudah setinggi itu tidak
+/// naik lagi, jadi stroke berulang tidak menumpuk tanpa batas.
 /// Normal dihitung ulang di akhir.
 pub fn sculpt(
     mesh: &mut Mesh,
@@ -674,6 +730,41 @@ pub fn sculpt(
                         let d = dot(sub(v.position, center), n);
                         let depth = d + radius * 0.2;
                         v.position = sub(v.position, scale_vec(n, depth * strength * f));
+                    }
+                }
+            }
+        }
+        Brush::Pinch => {
+            let n = brush_normal(mesh, center, radius);
+            if length(n) > 0.0 {
+                let strength = strength.clamp(0.0, 1.0);
+                for v in &mut mesh.vertices {
+                    let f = falloff(length(sub(v.position, center)), radius);
+                    if f > 0.0 {
+                        // Ke pusat brush, tapi hanya komponen bidang
+                        // singgung: permukaan tidak ikut tenggelam/naik.
+                        let to_center = sub(center, v.position);
+                        let tangent = sub(to_center, scale_vec(n, dot(to_center, n)));
+                        v.position =
+                            add(v.position, scale_vec(tangent, strength * f));
+                    }
+                }
+            }
+        }
+        Brush::Clay => {
+            let n = brush_normal(mesh, center, radius);
+            if length(n) > 0.0 {
+                let strength = strength.clamp(0.0, 1.0);
+                // Tinggi lapisan target di atas bidang singgung.
+                let target = radius * 0.3 * strength;
+                for v in &mut mesh.vertices {
+                    let f = falloff(length(sub(v.position, center)), radius);
+                    if f > 0.0 {
+                        let d = dot(sub(v.position, center), n);
+                        if d < target {
+                            v.position =
+                                add(v.position, scale_vec(n, (target - d) * f * 0.5));
+                        }
                     }
                 }
             }
@@ -878,6 +969,169 @@ pub fn export_stl(scene: &Scene) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Encode base64 standar (dengan padding) tanpa dependensi luar.
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0] as u32,
+            *chunk.get(1).unwrap_or(&0) as u32,
+            *chunk.get(2).unwrap_or(&0) as u32,
+        ];
+        let n = (b[0] << 16) | (b[1] << 8) | b[2];
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Escape string untuk JSON (nama objek/material).
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Export glTF 2.0 dasar (.gltf JSON, buffer biner tertanam base64):
+/// satu node+mesh+material per objek, transform diterapkan ke vertex
+/// (seperti OBJ/STL), warna material jadi baseColorFactor.
+/// Tanpa tekstur/UV/animasi.
+pub fn export_gltf(scene: &Scene) -> String {
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut buffer_views = String::new();
+    let mut accessors = String::new();
+    let mut meshes = String::new();
+    let mut materials = String::new();
+    let mut nodes = String::new();
+    // Tiap objek: 3 bufferView+accessor (posisi, normal, indeks).
+    for (i, obj) in scene.objects.iter().enumerate() {
+        let sep = if i == 0 { "" } else { "," };
+        let positions: Vec<Vec3> = obj
+            .mesh
+            .vertices
+            .iter()
+            .map(|v| transform_point(obj, v.position))
+            .collect();
+        let normals: Vec<Vec3> = obj
+            .mesh
+            .vertices
+            .iter()
+            .map(|v| {
+                let n = [
+                    v.normal[0] * inv_scale_component(obj.scale[0]),
+                    v.normal[1] * inv_scale_component(obj.scale[1]),
+                    v.normal[2] * inv_scale_component(obj.scale[2]),
+                ];
+                normalize(rotate(n, obj.rotation))
+            })
+            .collect();
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for p in &positions {
+            for k in 0..3 {
+                min[k] = min[k].min(p[k]);
+                max[k] = max[k].max(p[k]);
+            }
+        }
+        if positions.is_empty() {
+            min = [0.0; 3];
+            max = [0.0; 3];
+        }
+        // Tulis tiga blok data; offset selalu kelipatan 4 (f32/u32).
+        let mut views = [(0usize, 0usize); 3]; // (offset, byteLength)
+        for (slot, data) in [&positions, &normals].into_iter().enumerate() {
+            views[slot].0 = buffer.len();
+            for v in data {
+                for c in v {
+                    buffer.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+            views[slot].1 = buffer.len() - views[slot].0;
+        }
+        views[2].0 = buffer.len();
+        for idx in &obj.mesh.indices {
+            buffer.extend_from_slice(&idx.to_le_bytes());
+        }
+        views[2].1 = buffer.len() - views[2].0;
+
+        for (j, (offset, len)) in views.iter().enumerate() {
+            let target = if j == 2 { 34963 } else { 34962 }; // ELEMENT_ARRAY_BUFFER / ARRAY_BUFFER
+            buffer_views.push_str(&format!(
+                "{}{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{},\"target\":{}}}",
+                if i == 0 && j == 0 { "" } else { "," },
+                offset,
+                len,
+                target
+            ));
+        }
+        let base = i * 3;
+        accessors.push_str(&format!(
+            "{sep}{{\"bufferView\":{},\"componentType\":5126,\"count\":{},\"type\":\"VEC3\",\"min\":[{:?},{:?},{:?}],\"max\":[{:?},{:?},{:?}]}},\
+             {{\"bufferView\":{},\"componentType\":5126,\"count\":{},\"type\":\"VEC3\"}},\
+             {{\"bufferView\":{},\"componentType\":5125,\"count\":{},\"type\":\"SCALAR\"}}",
+            base,
+            positions.len(),
+            min[0],
+            min[1],
+            min[2],
+            max[0],
+            max[1],
+            max[2],
+            base + 1,
+            normals.len(),
+            base + 2,
+            obj.mesh.indices.len(),
+        ));
+        let name = json_escape(&obj.name);
+        meshes.push_str(&format!(
+            "{sep}{{\"name\":\"{name}\",\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{}}},\"indices\":{},\"material\":{i},\"mode\":4}}]}}",
+            base,
+            base + 1,
+            base + 2,
+        ));
+        let c = obj.color;
+        materials.push_str(&format!(
+            "{sep}{{\"name\":\"{name}\",\"pbrMetallicRoughness\":{{\"baseColorFactor\":[{:?},{:?},{:?},1.0],\"metallicFactor\":0.0,\"roughnessFactor\":0.8}},\"doubleSided\":true}}",
+            c[0].clamp(0.0, 1.0),
+            c[1].clamp(0.0, 1.0),
+            c[2].clamp(0.0, 1.0),
+        ));
+        nodes.push_str(&format!("{sep}{{\"name\":\"{name}\",\"mesh\":{i}}}"));
+    }
+    let node_indices: Vec<String> = (0..scene.objects.len()).map(|i| i.to_string()).collect();
+    format!(
+        "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"Taliat3D\"}},\
+         \"scene\":0,\"scenes\":[{{\"nodes\":[{}]}}],\
+         \"nodes\":[{nodes}],\"meshes\":[{meshes}],\"materials\":[{materials}],\
+         \"accessors\":[{accessors}],\"bufferViews\":[{buffer_views}],\
+         \"buffers\":[{{\"byteLength\":{},\"uri\":\"data:application/octet-stream;base64,{}\"}}]}}",
+        node_indices.join(","),
+        buffer.len(),
+        base64_encode(&buffer),
+    )
 }
 
 // Format proyek teks sederhana. Float ditulis dengan {:?} (representasi
@@ -1900,5 +2154,125 @@ f -4//1 -2//1 -1//1
         assert!(l[0] < -1.25 && l[1] > 0.08, "kiri {l:?}");
         assert!((l[0] + r[0]).abs() < 1e-4 && (l[1] - r[1]).abs() < 1e-4,
             "grab tidak simetris: kanan {r:?} kiri {l:?}");
+    }
+
+    #[test]
+    fn torus_counts_radius_winding() {
+        let m = torus(0.75, 0.32, 40, 24);
+        assert_eq!(m.vertices.len(), 41 * 25);
+        assert_eq!(m.triangle_count(), 40 * 24 * 2);
+        for v in &m.vertices {
+            // Jarak ke pusat tabung terdekat = minor_radius, normal satuan.
+            let ring = (v.position[0] * v.position[0] + v.position[2] * v.position[2]).sqrt();
+            let d = ((ring - 0.75).powi(2) + v.position[1].powi(2)).sqrt();
+            assert_approx(d, 0.32);
+            assert_approx(length(v.normal), 1.0);
+            // Normal menunjuk menjauhi pusat tabung.
+            let tube_center = [
+                0.75 * v.position[0] / ring.max(1e-6),
+                0.0,
+                0.75 * v.position[2] / ring.max(1e-6),
+            ];
+            assert!(dot(v.normal, sub(v.position, tube_center)) > 0.3);
+        }
+        // Winding: normal muka searah normal vertex rata-rata segitiga.
+        for tri in m.indices.chunks_exact(3) {
+            let p: Vec<Vec3> = tri.iter().map(|&j| m.vertices[j as usize].position).collect();
+            let face = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+            let n_avg = tri
+                .iter()
+                .fold([0.0; 3], |acc, &j| add(acc, m.vertices[j as usize].normal));
+            assert!(dot(face, n_avg) > 0.0, "winding torus terbalik");
+        }
+        let mut scene = Scene::new();
+        scene.add_torus();
+        assert_eq!(scene.objects[1].name, "Torus");
+        assert_eq!(scene.active, 1);
+    }
+
+    #[test]
+    fn sculpt_pinch_pulls_toward_center_in_tangent_plane() {
+        let mut m = plane(2.2, 16);
+        let center = [0.0, 0.0, 0.0];
+        let probe = nearest_vertex(&m, [0.55, 0.0, 0.0]);
+        let before = length(sub(m.vertices[probe].position, center));
+        sculpt(&mut m, center, 0.8, 1.0, Brush::Pinch, [0.0; 3]);
+        let after = m.vertices[probe].position;
+        assert!(
+            length(sub(after, center)) < before * 0.8,
+            "pinch tidak menarik ke pusat: {after:?}"
+        );
+        // Bidang singgung plane = XZ: tinggi tidak berubah.
+        assert!(after[1].abs() < 1e-5, "pinch mengubah tinggi: {after:?}");
+    }
+
+    #[test]
+    fn sculpt_clay_builds_capped_flat_layer() {
+        let mut m = plane(2.2, 16);
+        let center = [0.0, 0.0, 0.0];
+        let probe = nearest_vertex(&m, [0.0, 0.0, 0.0]);
+        // Target lapisan: radius 0.8 * 0.3 * strength 1.0 = 0.24.
+        for _ in 0..30 {
+            sculpt(&mut m, center, 0.8, 1.0, Brush::Clay, [0.0; 3]);
+        }
+        let y = m.vertices[probe].position[1];
+        assert!(y > 0.2, "clay tidak membangun lapisan: y={y}");
+        assert!(y <= 0.24 + 1e-4, "clay melewati batas lapisan: y={y}");
+        // Di luar radius tidak berubah.
+        let far = nearest_vertex(&m, [1.1, 0.0, 1.1]);
+        assert!(m.vertices[far].position[1].abs() < 1e-5);
+    }
+
+    #[test]
+    fn export_gltf_structure_buffer_and_color() {
+        let mut scene = Scene::new();
+        scene.objects[0].mesh = cube(2.0);
+        scene.objects[0].position = [10.0, 0.0, 0.0];
+        scene.objects[0].color = [1.0, 0.5, 0.0];
+        scene.add_torus();
+        let gltf = export_gltf(&scene);
+        assert!(gltf.starts_with("{\"asset\":{\"version\":\"2.0\""), "{:.80}", gltf);
+        for key in [
+            "\"scene\":0",
+            "\"scenes\":[{\"nodes\":[0,1]}]",
+            "\"meshes\":[",
+            "\"materials\":[",
+            "\"accessors\":[",
+            "\"bufferViews\":[",
+            "\"buffers\":[",
+            "\"baseColorFactor\":[1.0,0.5,0.0,1.0]",
+            "\"name\":\"Torus\"",
+            "data:application/octet-stream;base64,",
+        ] {
+            assert!(gltf.contains(key), "glTF kehilangan {key}");
+        }
+        // 2 objek -> 6 accessor, 6 bufferView, 2 mesh/material/node.
+        assert_eq!(gltf.matches("\"componentType\"").count(), 6);
+        assert_eq!(gltf.matches("\"byteOffset\"").count(), 6);
+        assert_eq!(gltf.matches("\"pbrMetallicRoughness\"").count(), 2);
+        // byteLength cocok dengan panjang base64 tertanam.
+        let byte_length: usize = gltf
+            .split("\"byteLength\":")
+            .last()
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let expected: usize = scene
+            .objects
+            .iter()
+            .map(|o| (o.mesh.vertices.len() * 6 + o.mesh.indices.len()) * 4)
+            .sum();
+        assert_eq!(byte_length, expected);
+        let encoded = gltf.split("base64,").last().unwrap().trim_end_matches("\"}]}");
+        assert_eq!(encoded.len(), byte_length.div_ceil(3) * 4);
+        // min/max posisi objek pertama membuktikan transform diterapkan.
+        assert!(gltf.contains("\"min\":[9.0,-1.0,-1.0]"), "min posisi salah");
+        assert!(gltf.contains("\"max\":[11.0,1.0,1.0]"), "max posisi salah");
+        // Kurung kurawal seimbang (JSON tidak terpotong).
+        assert_eq!(gltf.matches('{').count(), gltf.matches('}').count());
+        assert_eq!(gltf.matches('[').count(), gltf.matches(']').count());
     }
 }
