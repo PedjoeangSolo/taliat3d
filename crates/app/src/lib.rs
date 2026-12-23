@@ -1167,6 +1167,77 @@ fn read_file(name: &str) -> Result<(PathBuf, String), String> {
     Err(last_err)
 }
 
+// ---------- jembatan pemilih file Kotlin/SAF (v1.3) ----------
+// Lapisan Kotlin tipis (MainActivity.kt) membuka pemilih file native
+// Android (SAF OpenDocument). Rust dan Kotlin tidak saling memanggil
+// lewat JNI; mereka bertukar file penanda di folder internal aplikasi
+// (filesDir/Taliat3D, sama dengan internal_data_path Rust):
+//   Rust menulis   minta-impor.txt        -> Kotlin membuka SAF
+//   Kotlin menulis impor-terpilih.obj     (salinan file pilihan)
+//   Kotlin menulis impor-terpilih.nama    (nama asli; penanda selesai,
+//                                          ditulis terakhir)
+//   Kotlin menulis impor-batal.txt        -> pengguna membatalkan
+// Rust mengecek penanda hasil tiap frame dan menghapusnya sesudah
+// diproses, jadi tidak ada impor berulang. Core/UI Rust tidak berubah.
+
+/// Folder internal aplikasi untuk penanda jembatan. None di desktop.
+fn bridge_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        ANDROID_PATHS
+            .get()
+            .and_then(|(internal, _)| internal.clone())
+            .map(|p| p.join("Taliat3D"))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
+/// Minta Kotlin membuka pemilih file SAF. Err bila bukan Android
+/// (pemanggil memakai fallback desktop).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn request_import_picker() -> Result<(), String> {
+    let dir = bridge_dir().ok_or("pemilih file hanya di Android")?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // Bersihkan hasil lama supaya tidak terbaca sebagai pilihan baru.
+    for name in ["impor-terpilih.obj", "impor-terpilih.nama", "impor-batal.txt"] {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+    std::fs::write(dir.join("minta-impor.txt"), "obj")
+        .map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+/// Hasil pemilih file yang menunggu diproses Rust.
+enum ImportPick {
+    /// (nama asli file, isi OBJ)
+    Picked(String, String),
+    Cancelled,
+}
+
+/// Ambil hasil pilihan SAF bila sudah ada; penanda selalu dihapus
+/// sebelum isi diproses agar satu pilihan tidak diimpor dua kali.
+fn take_import_pick() -> Option<ImportPick> {
+    let dir = bridge_dir()?;
+    let cancel = dir.join("impor-batal.txt");
+    if cancel.exists() {
+        let _ = std::fs::remove_file(&cancel);
+        return Some(ImportPick::Cancelled);
+    }
+    let name_path = dir.join("impor-terpilih.nama");
+    let name = std::fs::read_to_string(&name_path).ok()?;
+    let obj_path = dir.join("impor-terpilih.obj");
+    let text = std::fs::read_to_string(&obj_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&name_path);
+    let _ = std::fs::remove_file(&obj_path);
+    let name = name.trim();
+    Some(ImportPick::Picked(
+        if name.is_empty() { "file terpilih".into() } else { name.to_string() },
+        text,
+    ))
+}
+
 /// Draft autosave: file terpisah di penyimpanan internal aplikasi, tidak
 /// pernah menimpa file proyek pilihan pengguna.
 fn draft_path() -> Option<PathBuf> {
@@ -1765,8 +1836,12 @@ fn ui(
                         };
                         ui.horizontal(|ui| {
                             if ui.add_sized([col, 48.0], big("Ekspor OBJ")).clicked() {
+                                // Nama ekspor dipisah dari file impor
+                                // (v1.3): dulu sama-sama taliat3d.obj
+                                // sehingga hasil ekspor sendiri
+                                // keimpor ulang tanpa sengaja.
                                 *status = match write_file(
-                                    "taliat3d.obj",
+                                    "taliat3d-ekspor.obj",
                                     &taliat3d_core::export_obj(scene),
                                 ) {
                                     Ok(p) => format!("OBJ tersimpan: {}", p.display()),
@@ -1794,25 +1869,37 @@ fn ui(
                                 };
                             }
                             if ui.add_sized([col, 48.0], big("Impor OBJ")).clicked() {
-                                match read_file("taliat3d.obj") {
-                                    Ok((path, text)) => {
-                                        match taliat3d_core::import_obj(&text) {
-                                            Ok(obj) => {
-                                                history.push(scene);
-                                                let name = obj.name.clone();
-                                                scene.add_imported(obj);
-                                                changed = true;
-                                                *status = format!(
-                                                    "OBJ diimpor sebagai {name}: {}",
-                                                    path.display()
-                                                );
-                                            }
-                                            Err(e) => {
-                                                *status = format!("File OBJ rusak: {e}")
+                                // Android: pemilih file native SAF lewat
+                                // lapisan Kotlin (penanda minta-impor).
+                                // Desktop: fallback nama tetap di folder
+                                // Downloads/Taliat3D.
+                                #[cfg(target_os = "android")]
+                                {
+                                    *status = match request_import_picker() {
+                                        Ok(()) => "Memilih file OBJ…".into(),
+                                        Err(e) => format!("Impor gagal: {e}"),
+                                    };
+                                }
+                                #[cfg(not(target_os = "android"))]
+                                {
+                                    *status = match read_file("taliat3d.obj") {
+                                        Ok((path, text)) => {
+                                            match taliat3d_core::import_obj(&text) {
+                                                Ok(obj) => {
+                                                    history.push(scene);
+                                                    let name = obj.name.clone();
+                                                    scene.add_imported(obj);
+                                                    changed = true;
+                                                    format!(
+                                                        "OBJ diimpor sebagai {name}: {}",
+                                                        path.display()
+                                                    )
+                                                }
+                                                Err(e) => format!("File OBJ rusak: {e}"),
                                             }
                                         }
-                                    }
-                                    Err(e) => *status = format!("Impor gagal: {e}"),
+                                        Err(e) => format!("Impor gagal: {e}"),
+                                    };
                                 }
                             }
                         });
@@ -2747,6 +2834,27 @@ impl App {
         } else {
             *anim_last = None;
         }
+        // Hasil pemilih file SAF (Kotlin) dicek tiap frame; penanda
+        // sudah dihapus take_import_pick sebelum diproses di sini.
+        match take_import_pick() {
+            Some(ImportPick::Picked(file_name, text)) => {
+                match taliat3d_core::import_obj(&text) {
+                    Ok(obj) => {
+                        history.push(scene);
+                        let name = obj.name.clone();
+                        scene.add_imported(obj);
+                        *dirty = true;
+                        *autosave_pending = true;
+                        *status = format!("OBJ {file_name} diimpor sebagai {name}");
+                    }
+                    Err(e) => *status = format!("File {file_name} rusak: {e}"),
+                }
+            }
+            Some(ImportPick::Cancelled) => {
+                *status = "Impor OBJ dibatalkan.".into();
+            }
+            None => {}
+        }
         let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
         let full_output = gfx.egui_ctx.run(raw_input, |ctx| {
             let (ui_changed, viewport) = ui(
@@ -3509,6 +3617,18 @@ mod tests {
         assert!((slider_rail_width(393.0 - 104.0, 0.0) - 229.0).abs() < 0.01);
         // Layar sangat sempit: rel minimum tetap bisa disentuh.
         assert_eq!(slider_rail_width(50.0, 0.0), 72.0);
+    }
+
+    #[test]
+    fn import_bridge_desktop_has_no_picker() {
+        // Di desktop tidak ada lapisan Kotlin: jembatan kosong dan
+        // Impor OBJ memakai fallback folder Downloads.
+        #[cfg(not(target_os = "android"))]
+        {
+            assert!(bridge_dir().is_none());
+            assert!(take_import_pick().is_none());
+            assert!(request_import_picker().is_err());
+        }
     }
 
     #[test]
