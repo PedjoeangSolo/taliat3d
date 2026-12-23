@@ -284,6 +284,123 @@ struct Uniform {
     params: [f32; 4],
     // Posisi kamera dunia (untuk specular/fresnel); grid mengabaikannya.
     camera: [f32; 4],
+    // lights: intensitas key/fill/rim, w = 1 bila grading render aktif.
+    lights: [f32; 4],
+    // grade: exposure, contrast, saturation, vignette (compositing ringan).
+    grade: [f32; 4],
+    // Latar render: warna atas/bawah (gradien); solid memakai atas saja.
+    bg_top: [f32; 4],
+    bg_bottom: [f32; 4],
+    // screen: lebar/tinggi piksel untuk vignette.
+    screen: [f32; 4],
+}
+
+impl Uniform {
+    fn base(mvp: Mat4, model: Mat4, tint: [f32; 4], params: [f32; 4], camera: [f32; 4]) -> Self {
+        Self {
+            mvp,
+            model,
+            tint,
+            params,
+            camera,
+            lights: [1.0, 0.0, 0.0, 0.0],
+            grade: [1.0, 1.0, 1.0, 0.0],
+            bg_top: [0.08, 0.09, 0.11, 1.0],
+            bg_bottom: [0.08, 0.09, 0.11, 1.0],
+            screen: [1.0, 1.0, 0.0, 0.0],
+        }
+    }
+}
+
+/// Latar mode Render.
+#[derive(Clone, Copy, PartialEq)]
+enum RenderBackground {
+    Dark,
+    Light,
+    Gradient,
+}
+
+impl RenderBackground {
+    /// (warna atas, warna bawah) RGB.
+    fn colors(self) -> ([f32; 3], [f32; 3]) {
+        match self {
+            RenderBackground::Dark => ([0.05, 0.06, 0.08], [0.05, 0.06, 0.08]),
+            RenderBackground::Light => ([0.88, 0.89, 0.90], [0.88, 0.89, 0.90]),
+            RenderBackground::Gradient => ([0.35, 0.55, 0.85], [0.92, 0.85, 0.72]),
+        }
+    }
+}
+
+/// Pengaturan render ringan + compositing (mode Render saja; mode lain
+/// memakai pencahayaan viewport lama tanpa grading).
+#[derive(Clone, Copy)]
+struct RenderSettings {
+    background: RenderBackground,
+    key: f32,
+    fill: f32,
+    rim: f32,
+    shadow: f32,
+    exposure: f32,
+    contrast: f32,
+    saturation: f32,
+    vignette: f32,
+}
+
+impl Default for RenderSettings {
+    fn default() -> Self {
+        Self::studio()
+    }
+}
+
+impl RenderSettings {
+    fn studio() -> Self {
+        Self {
+            background: RenderBackground::Dark,
+            key: 1.1,
+            fill: 0.45,
+            rim: 0.7,
+            shadow: 0.55,
+            exposure: 1.05,
+            contrast: 1.05,
+            saturation: 1.05,
+            vignette: 0.35,
+        }
+    }
+    fn outdoor() -> Self {
+        Self {
+            background: RenderBackground::Gradient,
+            key: 1.35,
+            fill: 0.7,
+            rim: 0.35,
+            shadow: 0.45,
+            exposure: 1.1,
+            contrast: 1.0,
+            saturation: 1.15,
+            vignette: 0.15,
+        }
+    }
+    fn night() -> Self {
+        Self {
+            background: RenderBackground::Dark,
+            key: 0.55,
+            fill: 0.15,
+            rim: 1.3,
+            shadow: 0.7,
+            exposure: 0.9,
+            contrast: 1.2,
+            saturation: 0.85,
+            vignette: 0.65,
+        }
+    }
+    /// Tulis pengaturan ke uniform yang sudah terisi mvp/model/dll.
+    fn apply(&self, uniform: &mut Uniform, width: u32, height: u32) {
+        let (top, bottom) = self.background.colors();
+        uniform.lights = [self.key, self.fill, self.rim, 1.0];
+        uniform.grade = [self.exposure, self.contrast, self.saturation, self.vignette];
+        uniform.bg_top = [top[0], top[1], top[2], 1.0];
+        uniform.bg_bottom = [bottom[0], bottom[1], bottom[2], 1.0];
+        uniform.screen = [width.max(1) as f32, height.max(1) as f32, 0.0, 0.0];
+    }
 }
 
 /// Tampilan material viewport (matcap sederhana lewat parameter shader,
@@ -327,7 +444,16 @@ struct Gfx {
     queue: wgpu::Queue,
     mesh_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
+    bg_pipeline: wgpu::RenderPipeline,
+    shadow_pipeline: wgpu::RenderPipeline,
     uniform_layout: wgpu::BindGroupLayout,
+    // Bayangan blob: buffer segitiga elips yang ditulis ulang tiap
+    // frame mode Render (kecil, 32 segitiga).
+    shadow_vertices: wgpu::Buffer,
+    shadow_uniform: wgpu::Buffer,
+    shadow_bind_group: wgpu::BindGroup,
+    bg_uniform: wgpu::Buffer,
+    bg_bind_group: wgpu::BindGroup,
     depth_view: wgpu::TextureView,
     grid_vertices: wgpu::Buffer,
     grid_count: u32,
@@ -340,10 +466,24 @@ struct Gfx {
 }
 
 const SHADER: &str = r#"
-struct Uniform { mvp: mat4x4<f32>, model: mat4x4<f32>, tint: vec4<f32>, params: vec4<f32>, camera: vec4<f32> }
+struct Uniform { mvp: mat4x4<f32>, model: mat4x4<f32>, tint: vec4<f32>, params: vec4<f32>, camera: vec4<f32>, lights: vec4<f32>, grade: vec4<f32>, bg_top: vec4<f32>, bg_bottom: vec4<f32>, screen: vec4<f32> }
 @group(0) @binding(0) var<uniform> u: Uniform;
 struct VsIn { @location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec3<f32> }
 struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) normal: vec3<f32>, @location(1) color: vec3<f32>, @location(2) world: vec3<f32> }
+// Compositing ringan: tone mapping filmic sederhana + kontras +
+// saturasi + vignette. Hanya aktif di mode Render (lights.w = 1);
+// mode lain lolos apa adanya agar viewport sculpt tidak berubah rasa.
+fn grade(color: vec3<f32>, frag_pos: vec2<f32>) -> vec3<f32> {
+    if (u.lights.w < 0.5) { return color; }
+    var c = color * u.grade.x;
+    c = c / (c + vec3<f32>(0.85)) * 1.85;
+    c = (c - vec3<f32>(0.5)) * u.grade.y + vec3<f32>(0.5);
+    let lum = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    c = mix(vec3<f32>(lum), c, u.grade.z);
+    let uv = frag_pos / max(u.screen.xy, vec2<f32>(1.0)) - vec2<f32>(0.5);
+    c *= 1.0 - u.grade.w * dot(uv, uv) * 1.6;
+    return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+}
 @vertex fn vs_mesh(in: VsIn) -> VsOut {
     var out: VsOut;
     out.clip = u.mvp * vec4<f32>(in.pos, 1.0);
@@ -354,16 +494,26 @@ struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) normal: vec3<f32
 }
 @fragment fn fs_mesh(in: VsOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
-    let light = normalize(vec3<f32>(0.5, 0.8, 0.6));
     let view = normalize(u.camera.xyz - in.world);
-    let diffuse = max(dot(n, light), 0.0);
+    // Pencahayaan 3 titik: key hangat dari kanan atas, fill dingin
+    // dari kiri, rim dari belakang untuk memisahkan siluet dari latar.
+    // Di luar mode Render fill/rim = 0 dan key = 1 (rasa lama).
+    let key_dir = normalize(vec3<f32>(0.5, 0.8, 0.6));
+    let fill_dir = normalize(vec3<f32>(-0.65, 0.25, 0.55));
+    let rim_dir = normalize(vec3<f32>(-0.35, 0.65, -0.8));
+    let key = u.lights.x * max(dot(n, key_dir), 0.0);
+    let fill = u.lights.y * max(dot(n, fill_dir), 0.0);
+    let rim = u.lights.z * pow(max(dot(n, rim_dir), 0.0), 2.0)
+        * pow(1.0 - max(dot(n, view), 0.0), 1.5);
     // params: ambient, diffuse, specular, shininess (matcap sederhana).
-    let shade = u.params.x + u.params.y * diffuse;
-    let halfway = normalize(light + view);
-    let specular = u.params.z * pow(max(dot(n, halfway), 0.0), u.params.w);
+    let shade = u.params.x + u.params.y * (key + 0.55 * fill);
+    let halfway = normalize(key_dir + view);
+    let specular = u.params.z * u.lights.x * pow(max(dot(n, halfway), 0.0), u.params.w);
     let fresnel = pow(1.0 - max(dot(n, view), 0.0), 3.0) * u.params.z * 0.35;
-    let lit = in.color * u.tint.rgb * shade + vec3<f32>(specular + fresnel);
-    return vec4<f32>(lit, 1.0);
+    let lit = in.color * u.tint.rgb * shade
+        + vec3<f32>(specular + fresnel)
+        + vec3<f32>(0.85, 0.9, 1.0) * rim * 0.55;
+    return vec4<f32>(grade(lit, in.clip.xy), 1.0);
 }
 @vertex fn vs_line(in: VsIn) -> VsOut {
     var out: VsOut;
@@ -375,6 +525,26 @@ struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) normal: vec3<f32
 }
 @fragment fn fs_line(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(in.color, 1.0);
+}
+// Latar fullscreen: segitiga besar dari vertex_index, gradien
+// bg_top -> bg_bottom mengikuti posisi layar.
+struct BgOut { @builtin(position) clip: vec4<f32>, @location(0) t: f32 }
+@vertex fn vs_bg(@builtin(vertex_index) idx: u32) -> BgOut {
+    var out: BgOut;
+    let x = f32(i32(idx & 1u) * 4 - 1);
+    let y = f32(i32(idx >> 1u) * 4 - 1);
+    out.clip = vec4<f32>(x, y, 1.0, 1.0);
+    out.t = (y + 1.0) * 0.5;
+    return out;
+}
+@fragment fn fs_bg(in: BgOut) -> @location(0) vec4<f32> {
+    let color = mix(u.bg_bottom.rgb, u.bg_top.rgb, in.t);
+    return vec4<f32>(grade(color, in.clip.xy), 1.0);
+}
+// Bayangan lantai blob: alpha dari normal.x (faktor radial 1 di
+// tengah, 0 di tepi) dikali tint.a (kekuatan bayangan).
+@fragment fn fs_shadow(in: VsOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, in.normal.x * u.tint.a);
 }
 "#;
 
@@ -404,13 +574,13 @@ fn make_uniform(
     use wgpu::util::DeviceExt;
     let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("uniform"),
-        contents: bytemuck::bytes_of(&Uniform {
-            mvp: IDENTITY,
-            model: IDENTITY,
-            tint: [1.0; 4],
-            params: [0.35, 0.65, 0.05, 8.0],
-            camera: [0.0, 0.0, 5.0, 1.0],
-        }),
+        contents: bytemuck::bytes_of(&Uniform::base(
+            IDENTITY,
+            IDENTITY,
+            [1.0; 4],
+            [0.35, 0.65, 0.05, 8.0],
+            [0.0, 0.0, 5.0, 1.0],
+        )),
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -422,6 +592,174 @@ fn make_uniform(
         }],
     });
     (buffer, bind_group)
+}
+
+const SHADOW_SEGMENTS: usize = 32;
+
+/// Empat pipeline untuk satu format warna: mesh, garis grid, latar
+/// fullscreen, bayangan blob. Dipakai surface dan ekspor PNG offscreen
+/// (formatnya bisa beda dari surface).
+fn make_pipelines(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+) -> (
+    wgpu::RenderPipeline,
+    wgpu::RenderPipeline,
+    wgpu::RenderPipeline,
+    wgpu::RenderPipeline,
+) {
+    let vertex_layout = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<GpuVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3],
+    };
+    let make = |vs: &str,
+                fs: &str,
+                topology: wgpu::PrimitiveTopology,
+                with_vertices: bool,
+                blend: wgpu::BlendState,
+                depth_write: bool,
+                depth_compare: wgpu::CompareFunction| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some(vs),
+                buffers: if with_vertices {
+                    std::slice::from_ref(&vertex_layout)
+                } else {
+                    &[]
+                },
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some(fs),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology,
+                cull_mode: None, // dua sisi: sculpt dari dalam tetap terlihat
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: depth_write,
+                depth_compare,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        })
+    };
+    use wgpu::CompareFunction as Cmp;
+    use wgpu::PrimitiveTopology as Topo;
+    (
+        make("vs_mesh", "fs_mesh", Topo::TriangleList, true, wgpu::BlendState::REPLACE, true, Cmp::Less),
+        make("vs_line", "fs_line", Topo::LineList, true, wgpu::BlendState::REPLACE, true, Cmp::Less),
+        // Latar digambar pertama di kedalaman terjauh, tanpa tulis depth.
+        make("vs_bg", "fs_bg", Topo::TriangleList, false, wgpu::BlendState::REPLACE, false, Cmp::Always),
+        make("vs_mesh", "fs_shadow", Topo::TriangleList, true, wgpu::BlendState::ALPHA_BLENDING, false, Cmp::LessEqual),
+    )
+}
+
+/// Bounds dunia scene (min, maks) dari vertex tertransformasi.
+/// None bila scene kosong.
+fn scene_bounds(scene: &Scene) -> Option<(Vec3, Vec3)> {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    let mut any = false;
+    for obj in &scene.objects {
+        for v in &obj.mesh.vertices {
+            let p = taliat3d_core::transform_point(obj, v.position);
+            any = true;
+            for i in 0..3 {
+                min[i] = min[i].min(p[i]);
+                max[i] = max[i].max(p[i]);
+            }
+        }
+    }
+    any.then_some((min, max))
+}
+
+/// Segitiga elips bayangan blob di lantai (y = dasar scene), faktor
+/// radial di normal.x: 1 di tengah memudar ke 0 di tepi.
+fn shadow_vertices(bounds: (Vec3, Vec3)) -> Vec<GpuVertex> {
+    let (min, max) = bounds;
+    let center = [(min[0] + max[0]) / 2.0, min[1] + 0.01, (min[2] + max[2]) / 2.0];
+    let radius = [
+        ((max[0] - min[0]) / 2.0 * 1.15).max(0.3),
+        ((max[2] - min[2]) / 2.0 * 1.15).max(0.3),
+    ];
+    let rim = |i: usize, scale: f32, factor: f32| {
+        let t = i as f32 / SHADOW_SEGMENTS as f32 * std::f32::consts::TAU;
+        GpuVertex {
+            position: [
+                center[0] + radius[0] * scale * t.cos(),
+                center[1],
+                center[2] + radius[1] * scale * t.sin(),
+            ],
+            normal: [factor, 1.0, 0.0],
+            color: [0.0; 3],
+        }
+    };
+    let middle = GpuVertex {
+        position: center,
+        normal: [1.0, 1.0, 0.0],
+        color: [0.0; 3],
+    };
+    let mut out = Vec::with_capacity(SHADOW_SEGMENTS * 3);
+    for i in 0..SHADOW_SEGMENTS {
+        // Cincin dalam (faktor 0,85) ke tepi luar (0) lewat dua segitiga
+        // per segmen tidak muat buffer tetap; satu kipas tengah->tepi
+        // dengan faktor tengah 1 sudah memudar halus.
+        out.push(middle);
+        out.push(rim(i, 1.0, 0.0));
+        out.push(rim(i + 1, 1.0, 0.0));
+    }
+    out
+}
+
+/// Uniform satu objek untuk viewport/PNG. Di mode Render: tanpa
+/// penanda objek aktif (hasil bersih) + cahaya/grading dari pengaturan.
+fn object_uniform(
+    vp: Mat4,
+    obj: &taliat3d_core::Object,
+    active: bool,
+    eye: Vec3,
+    material: MaterialView,
+    render: Option<&RenderSettings>,
+    width: u32,
+    height: u32,
+) -> Uniform {
+    let model = model_matrix(obj);
+    let (mat_tint, mat_params) = material.params();
+    let bright = match render {
+        Some(_) => 1.0,
+        None if active => 1.25,
+        None => 0.75,
+    };
+    let mut uniform = Uniform::base(
+        mul(vp, model),
+        model,
+        [mat_tint[0] * bright, mat_tint[1] * bright, mat_tint[2] * bright, 1.0],
+        mat_params,
+        [eye[0], eye[1], eye[2], 1.0],
+    );
+    if let Some(settings) = render {
+        settings.apply(&mut uniform, width, height);
+    }
+    uniform
 }
 
 impl Gfx {
@@ -530,52 +868,8 @@ impl Gfx {
                 bind_group_layouts: &[&uniform_layout],
                 push_constant_ranges: &[],
             });
-        let vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<GpuVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3],
-        };
-        let make_pipeline = |vs: &str, fs: &str, topology| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: None,
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some(vs),
-                    buffers: &[vertex_layout.clone()],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(fs),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology,
-                    cull_mode: None, // dua sisi: sculpt dari dalam tetap terlihat
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::Less,
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                multiview: None,
-                cache: None,
-            })
-        };
-        let mesh_pipeline =
-            make_pipeline("vs_mesh", "fs_mesh", wgpu::PrimitiveTopology::TriangleList);
-        let line_pipeline =
-            make_pipeline("vs_line", "fs_line", wgpu::PrimitiveTopology::LineList);
+        let pipelines = make_pipelines(&device, &pipeline_layout, &shader, format);
+        let (mesh_pipeline, line_pipeline, bg_pipeline, shadow_pipeline) = pipelines;
 
         // Grid lantai + sumbu XYZ.
         let mut grid: Vec<GpuVertex> = Vec::new();
@@ -603,6 +897,14 @@ impl Gfx {
             usage: wgpu::BufferUsages::VERTEX,
         });
         let (grid_uniform, grid_bind_group) = make_uniform(&device, &uniform_layout);
+        let (bg_uniform, bg_bind_group) = make_uniform(&device, &uniform_layout);
+        let (shadow_uniform, shadow_bind_group) = make_uniform(&device, &uniform_layout);
+        let shadow_vertices = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("blob shadow"),
+            size: (SHADOW_SEGMENTS * 3 * std::mem::size_of::<GpuVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let egui_ctx = egui::Context::default();
         egui_ctx.set_zoom_factor(1.25); // tombol ramah jari
@@ -626,7 +928,14 @@ impl Gfx {
             queue,
             mesh_pipeline,
             line_pipeline,
+            bg_pipeline,
+            shadow_pipeline,
             uniform_layout,
+            shadow_vertices,
+            shadow_uniform,
+            shadow_bind_group,
+            bg_uniform,
+            bg_bind_group,
             grid_vertices,
             grid_count: grid.len() as u32,
             grid_uniform,
@@ -856,6 +1165,7 @@ enum Mode {
     Sculpt,
     Paint,
     Pose,
+    Render,
 }
 
 struct App {
@@ -870,6 +1180,9 @@ struct App {
     mask_mode: bool,
     paint_color: Vec3,
     material: MaterialView,
+    render: RenderSettings,
+    // Tombol Ekspor PNG di UI meminta render offscreen sesudah frame ini.
+    export_png: bool,
     slot: usize,
     gizmo_mode: GizmoMode,
     gizmo_drag: Option<GizmoDrag>,
@@ -921,6 +1234,8 @@ impl Default for App {
             mask_mode: false,
             paint_color: [0.85, 0.35, 0.35],
             material: MaterialView::Clay,
+            render: RenderSettings::default(),
+            export_png: false,
             slot: 1,
             gizmo_mode: GizmoMode::Move,
             gizmo_drag: None,
@@ -1161,8 +1476,8 @@ impl App {
     }
 
     fn pointer_drag(&mut self, from: (f32, f32), to: (f32, f32)) {
-        if self.mode == Mode::Pose {
-            // Mode Pose: satu jari orbit, pose diatur slider panel.
+        if matches!(self.mode, Mode::Pose | Mode::Render) {
+            // Mode Pose/Render: satu jari orbit, sisanya slider panel.
             self.orbit(to.0 - from.0, to.1 - from.1);
         } else if self.mode == Mode::Object {
             if let Some(drag) = self.gizmo_drag {
@@ -1217,6 +1532,8 @@ fn ui(
     mask_mode: &mut bool,
     paint_color: &mut Vec3,
     material: &mut MaterialView,
+    render: &mut RenderSettings,
+    export_png: &mut bool,
     slot: &mut usize,
     gizmo_mode: &mut GizmoMode,
     gizmo: Option<[((f32, f32), (f32, f32)); 3]>,
@@ -1245,6 +1562,7 @@ fn ui(
             ui.selectable_value(mode, Mode::Sculpt, "Sculpt");
             ui.selectable_value(mode, Mode::Paint, "Paint");
             ui.selectable_value(mode, Mode::Pose, "Pose/Animasi");
+            ui.selectable_value(mode, Mode::Render, "Render");
             ui.separator();
             if ui.button("Undo").clicked() {
                 if history.undo(scene) {
@@ -1880,6 +2198,47 @@ fn ui(
                     }
                 }
             }
+            Mode::Render => {
+                // Render ringan + compositing: preset, latar, cahaya
+                // 3 titik, bayangan blob, grading. Grid disembunyikan
+                // di mode ini; satu jari orbit untuk membingkai hasil.
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Preset:");
+                    if ui.button("Studio").clicked() {
+                        *render = RenderSettings::studio();
+                    }
+                    if ui.button("Outdoor").clicked() {
+                        *render = RenderSettings::outdoor();
+                    }
+                    if ui.button("Malam").clicked() {
+                        *render = RenderSettings::night();
+                    }
+                    if ui.button("Ekspor PNG").clicked() {
+                        *export_png = true;
+                        *status = "Merender PNG…".into();
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Latar:");
+                    ui.selectable_value(&mut render.background, RenderBackground::Dark, "Gelap");
+                    ui.selectable_value(&mut render.background, RenderBackground::Light, "Terang");
+                    ui.selectable_value(
+                        &mut render.background,
+                        RenderBackground::Gradient,
+                        "Gradien",
+                    );
+                    ui.label("satu jari orbit; hasil tanpa grid/panel");
+                });
+                ui.spacing_mut().slider_width = (ui.available_width() - 170.0).max(100.0);
+                ui.add(egui::Slider::new(&mut render.key, 0.0..=2.0).text("Cahaya key"));
+                ui.add(egui::Slider::new(&mut render.fill, 0.0..=1.5).text("Cahaya fill"));
+                ui.add(egui::Slider::new(&mut render.rim, 0.0..=2.0).text("Cahaya rim"));
+                ui.add(egui::Slider::new(&mut render.shadow, 0.0..=1.0).text("Bayangan lantai"));
+                ui.add(egui::Slider::new(&mut render.exposure, 0.3..=2.0).text("Exposure"));
+                ui.add(egui::Slider::new(&mut render.contrast, 0.5..=1.8).text("Kontras"));
+                ui.add(egui::Slider::new(&mut render.saturation, 0.0..=2.0).text("Saturasi"));
+                ui.add(egui::Slider::new(&mut render.vignette, 0.0..=1.0).text("Vignette"));
+            }
         }
         // Inset aman gesture bar Android di bawah panel.
         ui.add_space(16.0);
@@ -2007,6 +2366,8 @@ impl App {
             mask_mode,
             paint_color,
             material,
+            render,
+            export_png,
             slot,
             gizmo_mode,
             gizmo_axis,
@@ -2112,6 +2473,8 @@ impl App {
                 mask_mode,
                 paint_color,
                 material,
+                render,
+                export_png,
                 slot,
                 gizmo_mode,
                 gizmo,
@@ -2171,45 +2534,84 @@ impl App {
             .create_view(&wgpu::TextureViewDescriptor::default());
 
         // Uniform kamera + objek (vp dihitung sebelum UI untuk gizmo).
+        let in_render = *mode == Mode::Render;
+        let settings = in_render.then_some(&*render);
         gfx.queue.write_buffer(
             &gfx.grid_uniform,
             0,
-            bytemuck::bytes_of(&Uniform {
-                mvp: vp,
-                model: IDENTITY,
-                tint: [1.0; 4],
-                params: [0.35, 0.65, 0.05, 8.0],
-                camera: [0.0, 0.0, 5.0, 1.0],
-            }),
+            bytemuck::bytes_of(&Uniform::base(
+                vp,
+                IDENTITY,
+                [1.0; 4],
+                [0.35, 0.65, 0.05, 8.0],
+                [0.0, 0.0, 5.0, 1.0],
+            )),
         );
+        // Latar: di luar mode Render warna viewport lama; di Render
+        // mengikuti pilihan latar + grading yang sama dengan mesh.
+        let mut bg_uniform = Uniform::base(
+            IDENTITY,
+            IDENTITY,
+            [1.0; 4],
+            [0.35, 0.65, 0.05, 8.0],
+            [0.0, 0.0, 5.0, 1.0],
+        );
+        if let Some(settings) = settings {
+            settings.apply(&mut bg_uniform, gfx.config.width, gfx.config.height);
+        }
+        gfx.queue
+            .write_buffer(&gfx.bg_uniform, 0, bytemuck::bytes_of(&bg_uniform));
         let eye = [
             *distance * pitch.cos() * yaw.sin(),
             *distance * pitch.sin(),
             *distance * pitch.cos() * yaw.cos(),
         ];
-        let (mat_tint, mat_params) = material.params();
         for (i, (obj, buffers)) in scene.objects.iter().zip(&gfx.objects).enumerate() {
-            let model = model_matrix(obj);
-            // Objek aktif lebih terang; tint material ikut dikalikan.
-            let bright = if i == scene.active { 1.25 } else { 0.75 };
-            let tint = [
-                mat_tint[0] * bright,
-                mat_tint[1] * bright,
-                mat_tint[2] * bright,
-                1.0,
-            ];
-            gfx.queue.write_buffer(
-                &buffers.uniform,
-                0,
-                bytemuck::bytes_of(&Uniform {
-                    mvp: mul(vp, model),
-                    model,
-                    tint,
-                    params: mat_params,
-                    camera: [eye[0], eye[1], eye[2], 1.0],
-                }),
+            let uniform = object_uniform(
+                vp,
+                obj,
+                i == scene.active,
+                eye,
+                *material,
+                settings,
+                gfx.config.width,
+                gfx.config.height,
             );
+            gfx.queue
+                .write_buffer(&buffers.uniform, 0, bytemuck::bytes_of(&uniform));
         }
+        // Bayangan blob mode Render di dasar scene.
+        let shadow_count = if in_render && render.shadow > 0.0 {
+            match scene_bounds(scene) {
+                Some(bounds) => {
+                    let vertices = shadow_vertices(bounds);
+                    gfx.queue.write_buffer(
+                        &gfx.shadow_vertices,
+                        0,
+                        bytemuck::cast_slice(&vertices),
+                    );
+                    let mut uniform = Uniform::base(
+                        vp,
+                        IDENTITY,
+                        [0.0, 0.0, 0.0, render.shadow * 0.55],
+                        [0.35, 0.65, 0.05, 8.0],
+                        [eye[0], eye[1], eye[2], 1.0],
+                    );
+                    render.apply(&mut uniform, gfx.config.width, gfx.config.height);
+                    // fs_shadow tidak memakai grading; tint.a harus utuh.
+                    uniform.tint[3] = render.shadow * 0.55;
+                    gfx.queue.write_buffer(
+                        &gfx.shadow_uniform,
+                        0,
+                        bytemuck::bytes_of(&uniform),
+                    );
+                    vertices.len() as u32
+                }
+                None => 0,
+            }
+        } else {
+            0
+        };
 
         let mut encoder = gfx
             .device
@@ -2248,10 +2650,22 @@ impl App {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_pipeline(&gfx.line_pipeline);
-            pass.set_bind_group(0, &gfx.grid_bind_group, &[]);
-            pass.set_vertex_buffer(0, gfx.grid_vertices.slice(..));
-            pass.draw(0..gfx.grid_count, 0..1);
+            // Latar dulu (gradien/solid), grid hanya di luar Render.
+            pass.set_pipeline(&gfx.bg_pipeline);
+            pass.set_bind_group(0, &gfx.bg_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+            if !in_render {
+                pass.set_pipeline(&gfx.line_pipeline);
+                pass.set_bind_group(0, &gfx.grid_bind_group, &[]);
+                pass.set_vertex_buffer(0, gfx.grid_vertices.slice(..));
+                pass.draw(0..gfx.grid_count, 0..1);
+            }
+            if shadow_count > 0 {
+                pass.set_pipeline(&gfx.shadow_pipeline);
+                pass.set_bind_group(0, &gfx.shadow_bind_group, &[]);
+                pass.set_vertex_buffer(0, gfx.shadow_vertices.slice(..));
+                pass.draw(0..shadow_count, 0..1);
+            }
 
             pass.set_pipeline(&gfx.mesh_pipeline);
             for buffers in &gfx.objects {
@@ -2267,7 +2681,211 @@ impl App {
         egui_cmds.push(encoder.finish());
         gfx.queue.submit(egui_cmds);
         frame.present();
+        if *export_png {
+            *export_png = false;
+            *status = match gfx.render_png(scene, *yaw, *pitch, *distance, *material, render) {
+                Ok(png) => match write_bytes("taliat3d.png", &png) {
+                    Ok(p) => format!(
+                        "PNG tersimpan ({} KB): {}",
+                        png.len() / 1024,
+                        p.display()
+                    ),
+                    Err(e) => format!("Ekspor PNG gagal: {e}"),
+                },
+                Err(e) => format!("Render PNG gagal: {e}"),
+            };
+        }
         gfx.window.request_redraw();
+    }
+}
+
+impl Gfx {
+    /// Render scene offscreen (tanpa grid/panel) ke PNG RGBA.
+    /// Ukuran mengikuti viewport, sisi terpanjang dibatasi 1280 px
+    /// agar file stored-PNG tetap wajar di HP.
+    fn render_png(
+        &mut self,
+        scene: &Scene,
+        yaw: f32,
+        pitch: f32,
+        distance: f32,
+        material: MaterialView,
+        settings: &RenderSettings,
+    ) -> Result<Vec<u8>, String> {
+        const MAX_EDGE: u32 = 1280;
+        let (vw, vh) = (self.config.width.max(1), self.config.height.max(1));
+        let scale = (MAX_EDGE as f32 / vw.max(vh) as f32).min(1.0);
+        let width = ((vw as f32 * scale) as u32).max(1);
+        let height = ((vh as f32 * scale) as u32).max(1);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let color = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("png color"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_view = make_depth(&self.device, width, height);
+        let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("taliat3d png"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+        let pipeline_layout =
+            self.device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: None,
+                    bind_group_layouts: &[&self.uniform_layout],
+                    push_constant_ranges: &[],
+                });
+        let (mesh_pipeline, _line, bg_pipeline, shadow_pipeline) =
+            make_pipelines(&self.device, &pipeline_layout, &shader, format);
+
+        let vp = view_projection(yaw, pitch, distance, width, height);
+        let eye = [
+            distance * pitch.cos() * yaw.sin(),
+            distance * pitch.sin(),
+            distance * pitch.cos() * yaw.cos(),
+        ];
+        // Uniform latar + objek + bayangan khusus ukuran PNG.
+        let mut bg = Uniform::base(IDENTITY, IDENTITY, [1.0; 4], [0.35, 0.65, 0.05, 8.0], [eye[0], eye[1], eye[2], 1.0]);
+        settings.apply(&mut bg, width, height);
+        self.queue
+            .write_buffer(&self.bg_uniform, 0, bytemuck::bytes_of(&bg));
+        for (obj, buffers) in scene.objects.iter().zip(&self.objects) {
+            let uniform =
+                object_uniform(vp, obj, false, eye, material, Some(settings), width, height);
+            self.queue
+                .write_buffer(&buffers.uniform, 0, bytemuck::bytes_of(&uniform));
+        }
+        let shadow_count = if settings.shadow > 0.0 {
+            match scene_bounds(scene) {
+                Some(bounds) => {
+                    let vertices = shadow_vertices(bounds);
+                    self.queue.write_buffer(
+                        &self.shadow_vertices,
+                        0,
+                        bytemuck::cast_slice(&vertices),
+                    );
+                    let mut uniform = Uniform::base(
+                        vp,
+                        IDENTITY,
+                        [0.0, 0.0, 0.0, settings.shadow * 0.55],
+                        [0.35, 0.65, 0.05, 8.0],
+                        [eye[0], eye[1], eye[2], 1.0],
+                    );
+                    settings.apply(&mut uniform, width, height);
+                    uniform.tint[3] = settings.shadow * 0.55;
+                    self.queue.write_buffer(
+                        &self.shadow_uniform,
+                        0,
+                        bytemuck::bytes_of(&uniform),
+                    );
+                    vertices.len() as u32
+                }
+                None => 0,
+            }
+        } else {
+            0
+        };
+
+        // Readback: baris GPU dipad ke kelipatan 256 byte.
+        let padded_row = (width * 4).div_ceil(256) * 256;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("png readback"),
+            size: (padded_row * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("png"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&bg_pipeline);
+            pass.set_bind_group(0, &self.bg_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+            if shadow_count > 0 {
+                pass.set_pipeline(&shadow_pipeline);
+                pass.set_bind_group(0, &self.shadow_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.shadow_vertices.slice(..));
+                pass.draw(0..shadow_count, 0..1);
+            }
+            pass.set_pipeline(&mesh_pipeline);
+            for buffers in &self.objects {
+                pass.set_bind_group(0, &buffers.bind_group, &[]);
+                pass.set_vertex_buffer(0, buffers.vertices.slice(..));
+                pass.set_index_buffer(buffers.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..buffers.index_count, 0, 0..1);
+            }
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &color,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|_| "readback PNG terputus".to_string())?
+            .map_err(|e| format!("map readback gagal: {e}"))?;
+        let data = slice.get_mapped_range();
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for row in 0..height {
+            let start = (row * padded_row) as usize;
+            rgba.extend_from_slice(&data[start..start + (width * 4) as usize]);
+        }
+        drop(data);
+        readback.unmap();
+        taliat3d_core::encode_png_rgba(width, height, &rgba)
     }
 }
 
@@ -2554,6 +3172,37 @@ mod tests {
         assert!(metal.1[3] > skin.1[3] && skin.1[3] > clay.1[3]);
         assert!(skin.0[0] > skin.0[2], "tint kulit harus hangat");
         assert!(metal.0[2] > metal.0[0], "tint logam harus dingin");
+    }
+
+    #[test]
+    fn render_presets_and_shadow_geometry() {
+        let studio = RenderSettings::studio();
+        let outdoor = RenderSettings::outdoor();
+        let night = RenderSettings::night();
+        assert!(studio.background == RenderBackground::Dark);
+        assert!(outdoor.background == RenderBackground::Gradient);
+        assert!(outdoor.key > studio.key && studio.key > night.key);
+        assert!(night.rim > studio.rim && night.vignette > outdoor.vignette);
+        // Gradien: atas dan bawah beda; solid sama.
+        let (top, bottom) = RenderBackground::Gradient.colors();
+        assert_ne!(top, bottom);
+        let (top, bottom) = RenderBackground::Light.colors();
+        assert_eq!(top, bottom);
+        // Uniform render membawa cahaya + grading + latar.
+        let mut uniform = Uniform::base(IDENTITY, IDENTITY, [1.0; 4], [0.0; 4], [0.0; 4]);
+        outdoor.apply(&mut uniform, 800, 600);
+        assert_eq!(uniform.lights, [outdoor.key, outdoor.fill, outdoor.rim, 1.0]);
+        assert_eq!(uniform.screen, [800.0, 600.0, 0.0, 0.0]);
+        // Bounds scene awal (sphere r=1 di asal) dan elips bayangan.
+        let scene = Scene::new();
+        let (min, max) = scene_bounds(&scene).unwrap();
+        assert!(min[1] < -0.99 && max[1] > 0.99, "{min:?} {max:?}");
+        let shadow = shadow_vertices((min, max));
+        assert_eq!(shadow.len(), SHADOW_SEGMENTS * 3);
+        // Tengah faktor 1, tepi 0, semua di lantai dasar scene.
+        assert_eq!(shadow[0].normal[0], 1.0);
+        assert_eq!(shadow[1].normal[0], 0.0);
+        assert!(shadow.iter().all(|v| (v.position[1] - (min[1] + 0.01)).abs() < 1e-6));
     }
 
     #[test]
