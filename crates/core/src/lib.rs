@@ -608,6 +608,147 @@ impl Skeleton {
     }
 }
 
+/// Satu keyframe: rotasi Euler XYZ radian satu tulang pada frame
+/// tertentu (24 fps di UI; frame di sini satuan timeline).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Keyframe {
+    pub frame: u32,
+    pub rotation: Vec3,
+}
+
+/// Animasi keyframe di atas rig: satu track per tulang (indeks sama
+/// dengan `Skeleton::bones`), interpolasi linear antar keyframe.
+/// `duration_frames` panjang timeline; frame == durasi adalah titik
+/// loop kembali ke frame 0 bila `looping`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Animation {
+    pub duration_frames: u32,
+    pub looping: bool,
+    pub tracks: Vec<Vec<Keyframe>>,
+}
+
+impl Animation {
+    pub fn new(duration_frames: u32, bone_count: usize) -> Self {
+        Self {
+            duration_frames: duration_frames.max(1),
+            looping: true,
+            tracks: vec![Vec::new(); bone_count],
+        }
+    }
+
+    pub fn has_keyframes(&self) -> bool {
+        self.tracks.iter().any(|t| !t.is_empty())
+    }
+
+    pub fn keyframe_frames(&self) -> Vec<u32> {
+        let mut frames: Vec<u32> = self
+            .tracks
+            .iter()
+            .flat_map(|t| t.iter().map(|k| k.frame))
+            .collect();
+        frames.sort_unstable();
+        frames.dedup();
+        frames
+    }
+
+    pub fn has_keyframe_at(&self, frame: u32) -> bool {
+        self.tracks.iter().any(|t| t.iter().any(|k| k.frame == frame))
+    }
+
+    /// Rekam pose penuh (rotasi semua tulang) sebagai keyframe di
+    /// `frame`; keyframe lama di frame yang sama ditimpa. Track
+    /// diperluas bila jumlah tulang bertambah.
+    pub fn record(&mut self, frame: u32, rotations: &[Vec3]) {
+        let frame = frame.min(self.duration_frames);
+        if self.tracks.len() < rotations.len() {
+            self.tracks.resize(rotations.len(), Vec::new());
+        }
+        for (track, &rotation) in self.tracks.iter_mut().zip(rotations) {
+            if rotation.iter().any(|v| !v.is_finite()) {
+                continue;
+            }
+            match track.binary_search_by_key(&frame, |k| k.frame) {
+                Ok(i) => track[i].rotation = rotation,
+                Err(i) => track.insert(i, Keyframe { frame, rotation }),
+            }
+        }
+    }
+
+    /// Hapus keyframe di `frame` dari semua track. True bila ada
+    /// yang terhapus.
+    pub fn delete_at(&mut self, frame: u32) -> bool {
+        let mut removed = false;
+        for track in &mut self.tracks {
+            let before = track.len();
+            track.retain(|k| k.frame != frame);
+            removed |= track.len() != before;
+        }
+        removed
+    }
+
+    /// Rotasi semua tulang pada `frame` (boleh pecahan untuk
+    /// playback halus): interpolasi linear antar keyframe terdekat;
+    /// sebelum keyframe pertama / sesudah terakhir ditahan, kecuali
+    /// looping yang menginterpolasi melintasi batas durasi kembali
+    /// ke keyframe pertama. Track kosong = rotasi nol.
+    pub fn sample(&self, frame: f32) -> Vec<Vec3> {
+        let duration = self.duration_frames.max(1) as f32;
+        let frame = if !frame.is_finite() {
+            0.0
+        } else if self.looping {
+            frame.rem_euclid(duration)
+        } else {
+            frame.clamp(0.0, duration)
+        };
+        self.tracks
+            .iter()
+            .map(|track| sample_track(track, frame, duration, self.looping))
+            .collect()
+    }
+}
+
+fn lerp_vec3(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+fn sample_track(track: &[Keyframe], frame: f32, duration: f32, looping: bool) -> Vec3 {
+    let Some(first) = track.first() else { return [0.0; 3] };
+    let last = track.last().unwrap();
+    if frame <= first.frame as f32 {
+        // Looping dan frame sebelum keyframe pertama: interpolasi
+        // dari keyframe terakhir (di frame-nya dikurangi durasi).
+        if looping && track.len() > 1 && first.frame > 0 {
+            let span = duration - last.frame as f32 + first.frame as f32;
+            if span > 0.0 {
+                let t = (frame + duration - last.frame as f32) / span;
+                return lerp_vec3(last.rotation, first.rotation, t.clamp(0.0, 1.0));
+            }
+        }
+        return first.rotation;
+    }
+    if frame >= last.frame as f32 {
+        if looping && track.len() > 1 && last.frame as f32 > first.frame as f32 {
+            let span = duration - last.frame as f32 + first.frame as f32;
+            if span > 0.0 {
+                let t = (frame - last.frame as f32) / span;
+                return lerp_vec3(last.rotation, first.rotation, t.clamp(0.0, 1.0));
+            }
+        }
+        return last.rotation;
+    }
+    let i = track.partition_point(|k| (k.frame as f32) <= frame);
+    let (a, b) = (&track[i - 1], &track[i]);
+    let span = (b.frame - a.frame) as f32;
+    if span <= 0.0 {
+        return b.rotation;
+    }
+    lerp_vec3(a.rotation, b.rotation, (frame - a.frame as f32) / span)
+}
+
 /// Scene: daftar objek + indeks objek aktif. Selalu minimal satu objek
 /// lewat API ini (delete_active menolak menghapus yang terakhir).
 #[derive(Debug, Clone, PartialEq)]
@@ -617,6 +758,8 @@ pub struct Scene {
     /// Rig scene (skeleton + skinning), bila sudah dibuat lewat
     /// template karakter atau Rig Otomatis.
     pub rig: Option<Skeleton>,
+    /// Animasi keyframe di atas rig, bila sudah direkam/dipreset.
+    pub animation: Option<Animation>,
 }
 
 impl Default for Scene {
@@ -632,6 +775,7 @@ impl Scene {
             objects: vec![Object::new("Sphere".into(), uv_sphere(1.0, 48, 32))],
             active: 0,
             rig: None,
+            animation: None,
         }
     }
 
@@ -769,6 +913,7 @@ impl Scene {
         // Template karakter langsung dapat rig + skinning otomatis
         // untuk keenam bagiannya, siap mode Pose.
         self.rig = Some(Skeleton::character());
+        self.animation = None;
         let parts: Vec<usize> = (first..first + 6).collect();
         self.bind_objects(&parts);
         6
@@ -828,6 +973,7 @@ impl Scene {
             }
         }
         self.rig = Some(Skeleton::from_bounds(min, max));
+        self.animation = None;
         let active = self.active;
         self.bind_objects(&[active]);
         true
@@ -906,6 +1052,98 @@ impl Scene {
             bone.pose_rotation = [0.0; 3];
         }
         self.apply_pose().is_ok()
+    }
+
+/// Rekam pose saat ini sebagai keyframe di `frame` (timeline
+    /// 0..=60, looping secara bawaan). False bila tidak ada rig.
+    pub fn record_keyframe(&mut self, frame: u32) -> bool {
+        let Some(rig) = &self.rig else { return false };
+        let rotations: Vec<Vec3> = rig.bones.iter().map(|b| b.pose_rotation).collect();
+        let bone_count = rig.bones.len();
+        let animation = self
+            .animation
+            .get_or_insert_with(|| Animation::new(60, bone_count));
+        animation.record(frame, &rotations);
+        true
+    }
+
+    /// Hapus keyframe di `frame`. False bila tidak ada animasi /
+    /// tidak ada keyframe di frame itu.
+    pub fn delete_keyframe(&mut self, frame: u32) -> bool {
+        match &mut self.animation {
+            Some(animation) => animation.delete_at(frame),
+            None => false,
+        }
+    }
+
+    /// Terapkan pose hasil sample animasi pada `frame` (boleh
+    /// pecahan) ke rig + skinning. False bila tidak ada rig/animasi.
+    pub fn apply_animation(&mut self, frame: f32) -> bool {
+        let (Some(rig), Some(animation)) = (&mut self.rig, &self.animation) else {
+            return false;
+        };
+        let rotations = animation.sample(frame);
+        for (bone, rotation) in rig.bones.iter_mut().zip(rotations) {
+            bone.pose_rotation = rotation;
+        }
+        self.apply_pose().is_ok()
+    }
+
+    /// Preset "Jalan di tempat": ayunan lengan/kaki berlawanan
+    /// (rotasi X) selama 48 frame looping untuk rig template /
+    /// Rig Otomatis (tulang dicari dari namanya). Keyframe di frame
+    /// 0/12/24/36, interpolasi + loop menutup siklusnya. Pose
+    /// langsung diterapkan di frame 0. False bila tidak ada rig
+    /// atau tulang ayun tidak ditemukan.
+    pub fn preset_walk(&mut self) -> bool {
+        let Some(rig) = &self.rig else { return false };
+        let find = |name: &str| rig.bones.iter().position(|b| b.name == name);
+        let (Some(arm_l), Some(arm_r), Some(leg_l), Some(leg_r)) = (
+            find("Lengan Atas Kiri"),
+            find("Lengan Atas Kanan"),
+            find("Paha Kiri"),
+            find("Paha Kanan"),
+        ) else {
+            return false;
+        };
+        let lower_l = find("Lengan Bawah Kiri");
+        let lower_r = find("Lengan Bawah Kanan");
+        let shin_l = find("Betis Kiri");
+        let shin_r = find("Betis Kanan");
+        let bone_count = rig.bones.len();
+        let mut animation = Animation::new(48, bone_count);
+        animation.looping = true;
+        // (frame, ayun kaki kiri, ayun kaki kanan); lengan berlawanan
+        // arah kaki sisi yang sama, betis/lengan bawah menekuk
+        // mengikuti ayunan ke belakang.
+        for (frame, leg_l_x, leg_r_x) in [
+            // frame, kaki kiri, kaki kanan (f32)
+            (0, 0.55f32, -0.55f32),
+            (12, 0.0f32, 0.0f32),
+            (24, -0.55f32, 0.55f32),
+            (36, 0.0f32, 0.0f32),
+        ] {
+            let mut rotations = vec![[0.0; 3]; bone_count];
+            rotations[leg_l][0] = leg_l_x;
+            rotations[leg_r][0] = leg_r_x;
+            rotations[arm_l][0] = -leg_l_x * 0.8;
+            rotations[arm_r][0] = -leg_r_x * 0.8;
+            if let Some(i) = lower_l {
+                rotations[i][0] = -0.25 - leg_l_x.max(0.0) * 0.3;
+            }
+            if let Some(i) = lower_r {
+                rotations[i][0] = -0.25 - leg_r_x.max(0.0) * 0.3;
+            }
+            if let Some(i) = shin_l {
+                rotations[i][0] = (-leg_l_x).max(0.0) * 0.7;
+            }
+            if let Some(i) = shin_r {
+                rotations[i][0] = (-leg_r_x).max(0.0) * 0.7;
+            }
+            animation.record(frame, &rotations);
+        }
+        self.animation = Some(animation);
+        self.apply_animation(0.0)
     }
 
     /// Siapkan perubahan topologi objek aktif yang terikat rig:
@@ -1243,6 +1481,7 @@ impl Scene {
         self.objects = vec![joined];
         self.active = 0;
         self.rig = None;
+        self.animation = None;
         true
     }
 }
@@ -2115,6 +2354,32 @@ pub fn save_project(scene: &Scene) -> String {
             }
         }
     }
+    // Animasi opsional di akhir file (v0.9+): hanya ditulis bila ada
+    // keyframe; file lama tanpa blok ini tetap terbaca (tanpa
+    // animasi), file beranimasi tidak bisa dibuka versi < v0.9.
+    if let Some(animation) = &scene.animation {
+        if animation.has_keyframes() {
+            let track_count = animation.tracks.iter().filter(|t| !t.is_empty()).count();
+            out.push_str(&format!(
+                "animation {} {} {}\n",
+                animation.duration_frames,
+                u8::from(animation.looping),
+                track_count
+            ));
+            for (bone, track) in animation.tracks.iter().enumerate() {
+                if track.is_empty() {
+                    continue;
+                }
+                out.push_str(&format!("track {bone} {}\n", track.len()));
+                for key in track {
+                    out.push_str(&format!(
+                        "key {} {:?} {:?} {:?}\n",
+                        key.frame, key.rotation[0], key.rotation[1], key.rotation[2]
+                    ));
+                }
+            }
+        }
+    }
     out
 }
 
@@ -2163,7 +2428,7 @@ pub fn load_project(text: &str) -> Result<Scene, String> {
         if line.trim().is_empty() {
             continue;
         }
-        if line.starts_with("rig ") {
+        if line.starts_with("rig ") || line.starts_with("animation ") {
             rig_line = Some(line.to_string());
             break;
         }
@@ -2340,9 +2605,16 @@ pub fn load_project(text: &str) -> Result<Scene, String> {
         });
     }
 
-    // Blok rig opsional sesudah semua objek (v0.8+).
+    // Blok rig opsional sesudah semua objek (v0.8+), lalu blok
+    // animasi opsional (v0.9+). Animasi tanpa rig tidak bermakna,
+    // tapi tetap dibaca supaya file tidak ditolak.
+    let mut animation_line: Option<String> = None;
     let rig = match rig_line {
         None => None,
+        Some(line) if line.starts_with("animation ") => {
+            animation_line = Some(line);
+            None
+        }
         Some(line) => {
             let mut it = line.split_whitespace();
             let (bone_count, binding_count) = match (it.next(), it.next(), it.next()) {
@@ -2456,13 +2728,92 @@ pub fn load_project(text: &str) -> Result<Scene, String> {
             Some(Skeleton { bones, bindings })
         }
     };
+    if animation_line.is_none() {
+        if let Some(line) = lines.next() {
+            if !line.trim().is_empty() {
+                if line.starts_with("animation ") {
+                    animation_line = Some(line.to_string());
+                } else {
+                    return Err(format!("baris tidak dikenal di akhir file: {line:?}"));
+                }
+            }
+        }
+    }
+    let animation = match animation_line {
+        None => None,
+        Some(line) => {
+            let mut it = line.split_whitespace();
+            let (duration, looping, track_count) = match (it.next(), it.next(), it.next(), it.next()) {
+                (Some("animation"), Some(d), Some(l), Some(n)) => (
+                    d.parse::<u32>().map_err(|_| format!("baris animation rusak: {line:?}"))?,
+                    match l {
+                        "0" => false,
+                        "1" => true,
+                        _ => return Err(format!("baris animation rusak: {line:?}")),
+                    },
+                    n.parse::<usize>().map_err(|_| format!("baris animation rusak: {line:?}"))?,
+                ),
+                _ => return Err(format!("baris animation rusak: {line:?}")),
+            };
+            if duration == 0 || duration > 3600 || track_count > 128 {
+                return Err("animasi melebihi batas wajar".into());
+            }
+            let bone_count = rig.as_ref().map(|r| r.bones.len()).unwrap_or(128);
+            let mut animation = Animation::new(duration, bone_count);
+            animation.looping = looping;
+            for _ in 0..track_count {
+                let line = next_line(&mut lines, "track")?;
+                let mut it = line.split_whitespace();
+                let (bone, key_count) = match (it.next(), it.next(), it.next()) {
+                    (Some("track"), Some(b), Some(n)) => (
+                        b.parse::<usize>().map_err(|_| format!("baris track rusak: {line:?}"))?,
+                        n.parse::<usize>().map_err(|_| format!("baris track rusak: {line:?}"))?,
+                    ),
+                    _ => return Err(format!("baris track rusak: {line:?}")),
+                };
+                if bone >= bone_count || key_count == 0 || key_count > 1000
+                    || !animation.tracks[bone].is_empty()
+                {
+                    return Err("track animasi tidak konsisten".into());
+                }
+                let mut prev_frame: Option<u32> = None;
+                for _ in 0..key_count {
+                    let line = next_line(&mut lines, "key")?;
+                    let tokens: Vec<&str> = line.split_whitespace().collect();
+                    if tokens.len() != 5 || tokens[0] != "key" {
+                        return Err(format!("baris key rusak: {line:?}"));
+                    }
+                    let frame: u32 = tokens[1]
+                        .parse()
+                        .map_err(|_| format!("baris key rusak: {line:?}"))?;
+                    let rotation: Vec<f32> = tokens[2..]
+                        .iter()
+                        .map(|t| t.parse::<f32>())
+                        .collect::<Result<_, _>>()
+                        .map_err(|_| format!("baris key rusak: {line:?}"))?;
+                    if frame > duration
+                        || prev_frame.is_some_and(|prev| frame <= prev)
+                        || rotation.iter().any(|v| !v.is_finite())
+                    {
+                        return Err(format!("keyframe tidak valid: {line:?}"));
+                    }
+                    prev_frame = Some(frame);
+                    animation.tracks[bone].push(Keyframe {
+                        frame,
+                        rotation: [rotation[0], rotation[1], rotation[2]],
+                    });
+                }
+            }
+            Some(animation)
+        }
+    };
     if objects.is_empty() {
         return Err("proyek tanpa objek".into());
     }
     if active >= objects.len() {
         return Err("indeks active di luar jangkauan".into());
     }
-    Ok(Scene { objects, active, rig })
+    Ok(Scene { objects, active, rig, animation })
 }
 
 /// Impor Wavefront OBJ dasar: `v` + `f` segitiga/poligon (fan),
@@ -3867,5 +4218,94 @@ f -4//1 -2//1 -1//1
         assert_eq!(rig.bindings[0].bind_positions.len(), total);
         assert!(scene.set_bone_pose(1, [0.0, 0.0, 0.5]));
         assert!(scene.reset_pose());
+    }
+
+    #[test]
+    fn animation_interpolates_loops_and_deletes() {
+        let mut anim = Animation::new(60, 2);
+        anim.record(0, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]);
+        anim.record(20, &[[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]);
+        // Tengah jalan: interpolasi linear.
+        assert_approx(anim.sample(10.0)[0][0], 0.5);
+        assert_approx(anim.sample(10.0)[1][0], 1.0);
+        // Looping: frame 60 kembali ke frame 0, frame 50 di antara
+        // keyframe terakhir (20) dan keyframe pertama (0+60).
+        assert_approx(anim.sample(60.0)[0][0], 0.0);
+        assert_approx(anim.sample(50.0)[0][0], 0.25);
+        // Tanpa loop: sesudah keyframe terakhir ditahan.
+        anim.looping = false;
+        assert_approx(anim.sample(50.0)[0][0], 1.0);
+        // Rekam ulang frame sama menimpa, hapus menghilangkan.
+        anim.record(20, &[[2.0, 0.0, 0.0], [1.0, 0.0, 0.0]]);
+        assert_approx(anim.sample(20.0)[0][0], 2.0);
+        assert!(anim.has_keyframe_at(20));
+        assert!(anim.delete_at(20));
+        assert!(!anim.has_keyframe_at(20));
+        assert!(!anim.delete_at(20));
+        assert_eq!(anim.keyframe_frames(), vec![0]);
+    }
+
+    #[test]
+    fn animation_record_apply_and_project_roundtrip() {
+        let mut scene = Scene::new();
+        scene.add_character();
+        assert!(scene.set_bone_pose(3, [0.8, 0.0, 0.0])); // lengan kiri
+        assert!(scene.record_keyframe(0));
+        assert!(scene.set_bone_pose(3, [-0.8, 0.0, 0.0]));
+        assert!(scene.record_keyframe(30));
+        // Sample tengah: lengan kembali netral.
+        assert!(scene.apply_animation(15.0));
+        assert_approx(scene.rig.as_ref().unwrap().bones[3].pose_rotation[0], 0.0);
+        // Roundtrip proyek: blok animasi terbaca, sample sama.
+        let text = save_project(&scene);
+        assert!(text.contains("animation 60 1"));
+        let mut loaded = load_project(&text).unwrap();
+        let anim = loaded.animation.as_ref().expect("animasi terbaca");
+        assert_eq!(anim.duration_frames, 60);
+        assert!(anim.looping);
+        assert_eq!(anim.keyframe_frames(), vec![0, 30]);
+        assert!(loaded.apply_animation(0.0));
+        assert_approx(loaded.rig.as_ref().unwrap().bones[3].pose_rotation[0], 0.8);
+        // Hapus keyframe lewat scene.
+        assert!(loaded.delete_keyframe(30));
+        assert_eq!(
+            loaded.animation.as_ref().unwrap().keyframe_frames(),
+            vec![0]
+        );
+        // File lama tanpa animasi tetap terbaca tanpa animasi.
+        let plain = save_project(&Scene::new());
+        assert!(!plain.contains("\nanimation "));
+        assert!(load_project(&plain).unwrap().animation.is_none());
+        // Keyframe rusak ditolak.
+        let bad = text.replace("key 0 ", "key 999 ");
+        assert!(load_project(&bad).is_err());
+    }
+
+    #[test]
+    fn preset_walk_swings_opposite_and_samples_change() {
+        let mut scene = Scene::new();
+        scene.add_character();
+        assert!(scene.preset_walk());
+        let anim = scene.animation.as_ref().unwrap();
+        assert_eq!(anim.duration_frames, 48);
+        assert!(anim.looping);
+        assert_eq!(anim.keyframe_frames(), vec![0, 12, 24, 36]);
+        // Frame 0: kaki kiri depan, kanan belakang, lengan berlawanan.
+        let at0 = anim.sample(0.0);
+        let leg_l = scene.rig.as_ref().unwrap().bones.iter().position(|b| b.name == "Paha Kiri").unwrap();
+        let leg_r = scene.rig.as_ref().unwrap().bones.iter().position(|b| b.name == "Paha Kanan").unwrap();
+        let arm_l = scene.rig.as_ref().unwrap().bones.iter().position(|b| b.name == "Lengan Atas Kiri").unwrap();
+        assert!(at0[leg_l][0] > 0.4 && at0[leg_r][0] < -0.4);
+        assert!(at0[arm_l][0] < 0.0, "lengan kiri berlawanan kaki kiri");
+        // Frame 24 kebalikannya, frame 12 netral: sample berubah.
+        let at24 = anim.sample(24.0);
+        assert!(at24[leg_l][0] < -0.4 && at24[leg_r][0] > 0.4);
+        assert_approx(anim.sample(12.0)[leg_l][0], 0.0);
+        // Loop mulus: frame 48 = frame 0, dan pose terapan bergerak.
+        assert_approx(anim.sample(48.0)[leg_l][0], at0[leg_l][0]);
+        assert!(scene.apply_animation(24.0));
+        assert!(scene.rig.as_ref().unwrap().is_posed());
+        // Tanpa rig preset menolak.
+        assert!(!Scene::new().preset_walk());
     }
 }
