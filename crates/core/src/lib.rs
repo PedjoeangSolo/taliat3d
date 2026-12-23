@@ -27,6 +27,10 @@ pub struct Mesh {
     /// (render memakai warna material objek); bila terisi panjangnya
     /// harus sama dengan `vertices`.
     pub colors: Vec<Vec3>,
+    /// Koordinat UV per-vertex 0..1 (boleh di luar rentang, sampler
+    /// repeat). Kosong = mesh tanpa UV; bila terisi panjangnya harus
+    /// sama dengan `vertices`.
+    pub uvs: Vec<[f32; 2]>,
 }
 
 impl Mesh {
@@ -75,6 +79,16 @@ impl Mesh {
     /// True bila mesh punya warna cat per-vertex.
     pub fn has_colors(&self) -> bool {
         self.colors.len() == self.vertices.len() && !self.colors.is_empty()
+    }
+
+    /// True bila mesh punya UV per-vertex.
+    pub fn has_uvs(&self) -> bool {
+        self.uvs.len() == self.vertices.len() && !self.uvs.is_empty()
+    }
+
+    /// UV vertex `i`, atau [0,0] bila mesh tanpa UV.
+    pub fn uv_at(&self, i: usize) -> [f32; 2] {
+        self.uvs.get(i).copied().unwrap_or([0.0; 2])
     }
 
     /// Jumlah segitiga.
@@ -156,8 +170,15 @@ pub fn cube(size: f32) -> Mesh {
     let mut mesh = Mesh::new();
     for (normal, corners) in faces {
         let base = mesh.vertices.len() as u32;
-        for position in corners {
-            mesh.vertices.push(Vertex { position, normal });
+        for (position, uv) in corners
+            .iter()
+            .zip([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+        {
+            mesh.vertices.push(Vertex {
+                position: *position,
+                normal,
+            });
+            mesh.uvs.push(uv);
         }
         mesh.indices
             .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -184,6 +205,10 @@ pub fn uv_sphere(radius: f32, segments: u32, rings: u32) -> Mesh {
                 position: [dir[0] * radius, dir[1] * radius, dir[2] * radius],
                 normal: dir,
             });
+            mesh.uvs.push([
+                seg as f32 / segments as f32,
+                1.0 - ring as f32 / rings as f32,
+            ]);
         }
     }
     let cols = segments + 1;
@@ -206,7 +231,7 @@ pub fn cylinder(radius: f32, height: f32, segments: u32) -> Mesh {
     let h = height / 2.0;
     let mut mesh = Mesh::new();
     // Sisi: dua ring (bawah, atas), jahitan diduplikat seperti sphere.
-    for (y, _) in [(-h, 0), (h, 1)] {
+    for (y, v) in [(-h, 0.0), (h, 1.0)] {
         for seg in 0..=segments {
             let theta = std::f32::consts::TAU * seg as f32 / segments as f32;
             let (sin, cos) = theta.sin_cos();
@@ -214,6 +239,7 @@ pub fn cylinder(radius: f32, height: f32, segments: u32) -> Mesh {
                 position: [radius * cos, y, radius * sin],
                 normal: [cos, 0.0, sin],
             });
+            mesh.uvs.push([seg as f32 / segments as f32, v]);
         }
     }
     let cols = segments + 1;
@@ -229,6 +255,7 @@ pub fn cylinder(radius: f32, height: f32, segments: u32) -> Mesh {
             position: [0.0, y, 0.0],
             normal,
         });
+        mesh.uvs.push([0.5, 0.5]);
         let ring = mesh.vertices.len() as u32;
         for seg in 0..=segments {
             let theta = std::f32::consts::TAU * seg as f32 / segments as f32;
@@ -237,6 +264,7 @@ pub fn cylinder(radius: f32, height: f32, segments: u32) -> Mesh {
                 position: [radius * cos, y, radius * sin],
                 normal,
             });
+            mesh.uvs.push([0.5 + 0.5 * cos, 0.5 + 0.5 * sin]);
         }
         for seg in 0..segments {
             let (a, b) = (ring + seg, ring + seg + 1);
@@ -266,6 +294,7 @@ pub fn cone(radius: f32, height: f32, segments: u32) -> Mesh {
             position: [radius * cos, -h, radius * sin],
             normal: [slope[0] * cos, slope[1], slope[0] * sin],
         });
+        mesh.uvs.push([seg as f32 / segments as f32, 0.0]);
     }
     for seg in 0..=segments {
         let theta = std::f32::consts::TAU * seg as f32 / segments as f32;
@@ -274,6 +303,7 @@ pub fn cone(radius: f32, height: f32, segments: u32) -> Mesh {
             position: [0.0, h, 0.0],
             normal: [slope[0] * cos, slope[1], slope[0] * sin],
         });
+        mesh.uvs.push([(seg as f32 + 0.5) / segments as f32, 1.0]);
     }
     let cols = segments + 1;
     for seg in 0..segments {
@@ -287,6 +317,7 @@ pub fn cone(radius: f32, height: f32, segments: u32) -> Mesh {
         position: [0.0, -h, 0.0],
         normal: [0.0, -1.0, 0.0],
     });
+    mesh.uvs.push([0.5, 0.5]);
     let ring = mesh.vertices.len() as u32;
     for seg in 0..=segments {
         let theta = std::f32::consts::TAU * seg as f32 / segments as f32;
@@ -295,6 +326,7 @@ pub fn cone(radius: f32, height: f32, segments: u32) -> Mesh {
             position: [radius * cos, -h, radius * sin],
             normal: [0.0, -1.0, 0.0],
         });
+        mesh.uvs.push([0.5 + 0.5 * cos, 0.5 + 0.5 * sin]);
     }
     for seg in 0..segments {
         mesh.indices
@@ -316,6 +348,10 @@ pub fn plane(size: f32, segments: u32) -> Mesh {
                 position: [x, 0.0, z],
                 normal: [0.0, 1.0, 0.0],
             });
+            mesh.uvs.push([
+                col as f32 / segments as f32,
+                row as f32 / segments as f32,
+            ]);
         }
     }
     let cols = segments + 1;
@@ -361,6 +397,10 @@ pub fn torus(
                 ],
                 normal,
             });
+            mesh.uvs.push([
+                i as f32 / major_segments as f32,
+                j as f32 / minor_segments as f32,
+            ]);
         }
     }
     let cols = minor_segments + 1;
@@ -394,6 +434,16 @@ pub const COLOR_PRESETS: [(&str, Vec3); 6] = [
     ("Abu", [0.75, 0.75, 0.75]),
 ];
 
+/// Tekstur diffuse satu objek: nama file asli + bytes gambar terenkode
+/// (PNG/JPG apa adanya). Core tidak mendekode gambar; aplikasi yang
+/// mendekode untuk GPU. Menyimpan bytes terenkode membuat file proyek/
+/// draft tetap ringkas dibanding piksel RGBA mentah.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Texture {
+    pub name: String,
+    pub encoded: Vec<u8>,
+}
+
 /// Satu objek di scene: mesh lokal + transform dunia + warna material.
 /// `rotation` radian Euler XYZ (diterapkan X, lalu Y, lalu Z).
 #[derive(Debug, Clone, PartialEq)]
@@ -404,6 +454,8 @@ pub struct Object {
     pub rotation: Vec3,
     pub scale: Vec3,
     pub color: Vec3,
+    /// Tekstur diffuse opsional (v1.5); None = warna material polos.
+    pub texture: Option<Texture>,
 }
 
 impl Object {
@@ -415,6 +467,7 @@ impl Object {
             rotation: [0.0; 3],
             scale: [1.0; 3],
             color: COLOR_PRESETS[0].1,
+            texture: None,
         }
     }
 }
@@ -1222,7 +1275,7 @@ impl Scene {
         let cell = diag / 16.0;
         use std::collections::HashMap;
         let mut cluster_of: Vec<u32> = Vec::with_capacity(mesh.vertices.len());
-        let mut sums: Vec<(Vec3, Vec3, f32, u32)> = Vec::new(); // pos, warna, mask maks, hitungan
+        let mut sums: Vec<(Vec3, Vec3, f32, u32, [f32; 2])> = Vec::new(); // pos, warna, mask maks, hitungan, uv
         let mut by_cell: HashMap<(i64, i64, i64), u32> = HashMap::new();
         for (i, v) in mesh.vertices.iter().enumerate() {
             let key = (
@@ -1231,7 +1284,7 @@ impl Scene {
                 ((v.position[2] - min[2]) / cell).floor() as i64,
             );
             let id = *by_cell.entry(key).or_insert_with(|| {
-                sums.push(([0.0; 3], [0.0; 3], 0.0, 0));
+                sums.push(([0.0; 3], [0.0; 3], 0.0, 0, [0.0; 2]));
                 sums.len() as u32 - 1
             });
             let entry = &mut sums[id as usize];
@@ -1239,6 +1292,9 @@ impl Scene {
             entry.1 = add(entry.1, mesh.color_at(i, [1.0; 3]));
             entry.2 = entry.2.max(mesh.mask_at(i));
             entry.3 += 1;
+            let uv = mesh.uv_at(i);
+            entry.4[0] += uv[0];
+            entry.4[1] += uv[1];
             cluster_of.push(id);
         }
         if sums.len() >= mesh.vertices.len() {
@@ -1273,10 +1329,11 @@ impl Scene {
             return Err("Detail- ditolak: semua segitiga runtuh.".into());
         }
         let had_colors = mesh.has_colors();
+        let had_uvs = mesh.has_uvs();
         let mut new_mesh = Mesh {
             vertices: sums
                 .iter()
-                .map(|(pos, _, _, n)| Vertex {
+                .map(|(pos, _, _, n, _)| Vertex {
                     position: scale_vec(*pos, 1.0 / *n as f32),
                     normal: [0.0; 3],
                 })
@@ -1285,7 +1342,16 @@ impl Scene {
             mask: sums.iter().map(|e| e.2).collect(),
             colors: if had_colors {
                 sums.iter()
-                    .map(|(_, c, _, n)| scale_vec(*c, 1.0 / *n as f32))
+                    .map(|(_, c, _, n, _)| scale_vec(*c, 1.0 / *n as f32))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            // UV cluster dirata-rata; di seam tekstur bisa meleset,
+            // tapi tetap sejajar dan tidak merusak topologi.
+            uvs: if had_uvs {
+                sums.iter()
+                    .map(|(_, _, _, n, uv)| [uv[0] / *n as f32, uv[1] / *n as f32])
                     .collect()
             } else {
                 Vec::new()
@@ -1375,6 +1441,7 @@ impl Scene {
         // bila mesh belum punya mask).
         let mut mask = mesh.mask.clone();
         let mut colors = mesh.colors.clone();
+        let mut uvs = mesh.uvs.clone();
         for &(a, b) in &edges {
             if !mask.is_empty() {
                 mask.push((mesh.mask_at(a as usize) + mesh.mask_at(b as usize)) * 0.5);
@@ -1385,6 +1452,10 @@ impl Scene {
                     mesh.color_at(b as usize, [1.0; 3]),
                 );
                 colors.push(scale_vec(add(ca, cb), 0.5));
+            }
+            if !uvs.is_empty() {
+                let (ua, ub) = (mesh.uv_at(a as usize), mesh.uv_at(b as usize));
+                uvs.push([(ua[0] + ub[0]) * 0.5, (ua[1] + ub[1]) * 0.5]);
             }
             let (va, vb) = (mesh.vertices[a as usize], mesh.vertices[b as usize]);
             vertices.push(Vertex {
@@ -1402,6 +1473,7 @@ impl Scene {
         mesh.indices = indices;
         mesh.mask = mask;
         mesh.colors = colors;
+        mesh.uvs = uvs;
         mesh.recompute_normals();
         Ok(total)
     }
@@ -1451,6 +1523,8 @@ impl Scene {
         let active = &self.objects[self.active];
         let (name, color) = (active.name.clone(), active.color);
         let any_colors = self.objects.iter().any(|o| o.mesh.has_colors());
+        let any_uvs = self.objects.iter().any(|o| o.mesh.has_uvs());
+        let active_texture = active.texture.clone();
         let mut mesh = Mesh::new();
         for obj in &self.objects {
             let base = mesh.vertices.len() as u32;
@@ -1469,6 +1543,9 @@ impl Scene {
                 if any_colors {
                     mesh.colors.push(obj.mesh.color_at(i, obj.color));
                 }
+                if any_uvs {
+                    mesh.uvs.push(obj.mesh.uv_at(i));
+                }
             }
             mesh.indices
                 .extend(obj.mesh.indices.iter().map(|&i| i + base));
@@ -1478,6 +1555,9 @@ impl Scene {
         }
         let mut joined = Object::new(name, mesh);
         joined.color = color;
+        // Tekstur gabungan mengikuti objek aktif; tekstur objek lain
+        // tidak bisa ikut dalam satu material (bisa di-undo).
+        joined.texture = active_texture;
         self.objects = vec![joined];
         self.active = 0;
         self.rig = None;
@@ -2035,9 +2115,21 @@ pub fn export_obj(scene: &Scene) -> String {
             let n = normalize(rotate(n, obj.rotation));
             out.push_str(&format!("vn {:.6} {:.6} {:.6}\n", n[0], n[1], n[2]));
         }
+        if obj.mesh.has_uvs() {
+            for uv in &obj.mesh.uvs {
+                out.push_str(&format!("vt {:.6} {:.6}\n", uv[0], uv[1]));
+            }
+        }
+        if let Some(texture) = &obj.texture {
+            out.push_str(&format!("# taliat3d-texture {}\n", texture.name));
+        }
         for tri in obj.mesh.indices.chunks_exact(3) {
             let (a, b, c) = (tri[0] + offset + 1, tri[1] + offset + 1, tri[2] + offset + 1);
-            out.push_str(&format!("f {a}//{a} {b}//{b} {c}//{c}\n"));
+            if obj.mesh.has_uvs() {
+                out.push_str(&format!("f {a}/{a}/{a} {b}/{b}/{b} {c}/{c}/{c}\n"));
+            } else {
+                out.push_str(&format!("f {a}//{a} {b}//{b} {c}//{c}\n"));
+            }
         }
         offset += obj.mesh.vertices.len() as u32;
     }
@@ -2205,6 +2297,45 @@ fn json_escape(s: &str) -> String {
         }
     }
     out
+}
+
+/// Decode base64 standar; None bila ada karakter/padding rusak.
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some((byte - b'A') as u32),
+            b'a'..=b'z' => Some((byte - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((byte - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+        let last = (i + 1) * 4 == bytes.len();
+        let pad = chunk.iter().filter(|&&b| b == b'=').count();
+        if pad > 0 && (!last || pad > 2 || chunk[..4 - pad].contains(&b'=')) {
+            return None;
+        }
+        let mut n = 0u32;
+        for &b in &chunk[..4 - pad] {
+            n = (n << 6) | value(b)?;
+        }
+        n <<= 6 * pad;
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
 }
 
 /// Export glTF 2.0 dasar (.gltf JSON, buffer biner tertanam base64):
@@ -2390,6 +2521,34 @@ pub fn save_project(scene: &Scene) -> String {
                 for c in chunk {
                     out.push_str(&format!(" {:?} {:?} {:?}", c[0], c[1], c[2]));
                 }
+                out.push('\n');
+            }
+        }
+        // UV opsional (v1.5): hanya ditulis bila mesh punya UV.
+        if obj.mesh.has_uvs() {
+            out.push_str(&format!("uvs {}\n", obj.mesh.uvs.len()));
+            for chunk in obj.mesh.uvs.chunks(6) {
+                out.push_str("t");
+                for uv in chunk {
+                    out.push_str(&format!(" {:?} {:?}", uv[0], uv[1]));
+                }
+                out.push('\n');
+            }
+        }
+        // Tekstur opsional (v1.5): nama + bytes terenkode base64.
+        // File lama tanpa blok ini tetap terbaca; file bertekstur
+        // tidak bisa dibuka versi aplikasi sebelum v1.5.
+        if let Some(texture) = &obj.texture {
+            out.push_str(&format!(
+                "texture {} {} {}\n",
+                texture.name.len(),
+                texture.name,
+                texture.encoded.len()
+            ));
+            let encoded = base64_encode(&texture.encoded);
+            for chunk in encoded.as_bytes().chunks(100) {
+                out.push('x');
+                out.push_str(std::str::from_utf8(chunk).unwrap_or(""));
                 out.push('\n');
             }
         }
@@ -2621,7 +2780,90 @@ pub fn load_project(text: &str) -> Result<Scene, String> {
             (Vec::new(), vertices_line)
         };
 
+        // Baris uvs opsional sesudah colors, sebelum vertices (v1.5).
+        let (uvs, vertices_line) = if vertices_line.starts_with("uvs") {
+            let uv_count = parse_usize(vertices_line, "uvs")?;
+            if uv_count > MAX_VERTICES_PER_OBJECT {
+                return Err(format!("uvs melebihi batas {MAX_VERTICES_PER_OBJECT}"));
+            }
+            let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(uv_count);
+            while uvs.len() < uv_count {
+                let line = next_line(&mut lines, "uvs")?;
+                let rest = line
+                    .strip_prefix("t")
+                    .ok_or_else(|| format!("baris uvs rusak: {line:?}"))?;
+                let nums: Vec<f32> = rest
+                    .split_whitespace()
+                    .map(|t| t.parse::<f32>())
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| format!("baris uvs rusak: {line:?}"))?;
+                if nums.is_empty() || nums.len() % 2 != 0 || nums.iter().any(|n| !n.is_finite()) {
+                    return Err(format!("baris uvs rusak: {line:?}"));
+                }
+                for pair in nums.chunks_exact(2) {
+                    if uvs.len() >= uv_count {
+                        return Err("uvs tidak konsisten dengan vertices".into());
+                    }
+                    uvs.push([pair[0], pair[1]]);
+                }
+            }
+            (uvs, next_line(&mut lines, "vertices")?)
+        } else {
+            (Vec::new(), vertices_line)
+        };
+
+        // Blok texture opsional sesudah uvs (v1.5):
+        // "texture <panjang nama> <nama> <panjang bytes>" lalu baris
+        // "x<base64>" sampai bytes terkumpul.
+        let (texture, vertices_line) = if vertices_line.starts_with("texture ") {
+            let rest = &vertices_line["texture ".len()..];
+            let (name_len, rest) = rest
+                .split_once(' ')
+                .ok_or_else(|| format!("baris texture rusak: {vertices_line:?}"))?;
+            let name_len: usize = name_len
+                .parse()
+                .map_err(|_| format!("baris texture rusak: {vertices_line:?}"))?;
+            if name_len == 0 || name_len > MAX_NAME_BYTES || rest.len() <= name_len {
+                return Err(format!("baris texture rusak: {vertices_line:?}"));
+            }
+            let (name, byte_len) = rest.split_at(name_len);
+            let byte_len: usize = byte_len
+                .trim()
+                .parse()
+                .map_err(|_| format!("baris texture rusak: {vertices_line:?}"))?;
+            if byte_len == 0 || byte_len > 16 * 1024 * 1024 {
+                return Err("tekstur melebihi batas 16 MB".into());
+            }
+            let mut encoded = String::new();
+            let wanted = byte_len.div_ceil(3) * 4;
+            while encoded.len() < wanted {
+                let line = next_line(&mut lines, "texture")?;
+                let chunk = line
+                    .strip_prefix('x')
+                    .ok_or_else(|| format!("baris texture rusak: {line:?}"))?;
+                encoded.push_str(chunk.trim());
+                if encoded.len() > wanted {
+                    return Err("tekstur tidak konsisten".into());
+                }
+            }
+            let bytes = base64_decode(&encoded)
+                .filter(|b| b.len() == byte_len)
+                .ok_or("base64 tekstur rusak")?;
+            (
+                Some(Texture {
+                    name: name.to_string(),
+                    encoded: bytes,
+                }),
+                next_line(&mut lines, "vertices")?,
+            )
+        } else {
+            (None, vertices_line)
+        };
+
         let vertex_count = parse_usize(vertices_line, "vertices")?;
+        if !uvs.is_empty() && uvs.len() != vertex_count {
+            return Err("uvs tidak konsisten dengan vertices".into());
+        }
         if !colors.is_empty() && colors.len() != vertex_count {
             return Err("colors tidak konsisten dengan vertices".into());
         }
@@ -2687,7 +2929,9 @@ pub fn load_project(text: &str) -> Result<Scene, String> {
                 indices,
                 mask,
                 colors,
+                uvs,
             },
+            texture,
             position,
             rotation,
             scale,
@@ -2906,18 +3150,44 @@ pub fn load_project(text: &str) -> Result<Scene, String> {
     Ok(Scene { objects, active, rig, animation })
 }
 
-/// Impor Wavefront OBJ dasar: `v` + `f` segitiga/poligon (fan),
+/// Impor Wavefront OBJ: `v`/`vt` + `f` segitiga/poligon (fan),
 /// indeks `a`, `a/b`, `a/b/c`, `a//c`, dan indeks negatif relatif.
-/// Material/UV/normal diabaikan kecuali komentar `# taliat3d-color`
-/// dari ekspor kita sendiri. Normal dihitung ulang. Semua objek di file
-/// digabung jadi satu mesh; nama dari baris `o` pertama bila ada.
-/// Batas & validasi NaN/inf sama seperti load_project.
-pub fn import_obj(text: &str) -> Result<Object, String> {
+/// Vertex dipecah per pasangan (v, vt) unik supaya seam UV benar.
+/// Tiap grup `o`/`g` yang punya face jadi objek sendiri (model hasil
+/// ekstrak seperti AssetStudio: satu grup per bagian badan, masing-
+/// masing bisa dipasangi teksturnya sendiri). Material diabaikan
+/// kecuali komentar `# taliat3d-color` dari ekspor kita sendiri.
+/// Normal dihitung ulang. Batas & validasi NaN/inf sama seperti
+/// load_project.
+pub fn import_obj_objects(text: &str) -> Result<Vec<Object>, String> {
+    // Satu sudut face: (indeks posisi, indeks UV opsional).
+    type Corner = (u32, Option<u32>);
+    struct Group {
+        name: Option<String>,
+        faces: Vec<[Corner; 3]>,
+    }
     let mut positions: Vec<Vec3> = Vec::new();
     let mut vertex_colors: Vec<Option<Vec3>> = Vec::new();
-    let mut indices: Vec<u32> = Vec::new();
-    let mut name: Option<String> = None;
+    let mut texcoords: Vec<[f32; 2]> = Vec::new();
+    let mut groups: Vec<Group> = vec![Group {
+        name: None,
+        faces: Vec::new(),
+    }];
     let mut color: Option<Vec3> = None;
+    let mut total_indices = 0usize;
+    let resolve = |raw: i64, len: usize, line: &str| -> Result<u32, String> {
+        let idx = if raw > 0 {
+            raw - 1
+        } else if raw < 0 {
+            len as i64 + raw
+        } else {
+            return Err(format!("indeks f nol: {line:?}"));
+        };
+        if idx < 0 || idx as usize >= len {
+            return Err(format!("indeks f di luar jangkauan: {line:?}"));
+        }
+        Ok(idx as u32)
+    };
     for line in text.lines() {
         let line = line.trim();
         let mut parts = line.split_whitespace();
@@ -2948,40 +3218,78 @@ pub fn import_obj(text: &str) -> Result<Object, String> {
                     None
                 });
             }
+            Some("vt") => {
+                if texcoords.len() >= MAX_VERTICES_PER_OBJECT {
+                    return Err(format!("uv melebihi batas {MAX_VERTICES_PER_OBJECT}"));
+                }
+                let nums: Vec<f32> = parts
+                    .take(2)
+                    .map(|t| t.parse::<f32>())
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| format!("baris vt rusak: {line:?}"))?;
+                if nums.len() != 2 || nums.iter().any(|n| !n.is_finite()) {
+                    return Err(format!("baris vt rusak: {line:?}"));
+                }
+                texcoords.push([nums[0], nums[1]]);
+            }
             Some("f") => {
-                let mut face: Vec<u32> = Vec::new();
+                let mut face: Vec<Corner> = Vec::new();
                 for token in parts {
-                    let head = token.split('/').next().unwrap_or("");
+                    let mut seg = token.split('/');
+                    let head = seg.next().unwrap_or("");
                     let raw: i64 = head
                         .parse()
                         .map_err(|_| format!("baris f rusak: {line:?}"))?;
-                    // Indeks OBJ 1-based; negatif relatif dari vertex terakhir.
-                    let idx = if raw > 0 {
-                        raw - 1
-                    } else if raw < 0 {
-                        positions.len() as i64 + raw
-                    } else {
-                        return Err(format!("indeks f nol: {line:?}"));
+                    let v = resolve(raw, positions.len(), line)?;
+                    let vt = match seg.next() {
+                        Some(t) if !t.is_empty() => {
+                            let raw: i64 = t
+                                .parse()
+                                .map_err(|_| format!("baris f rusak: {line:?}"))?;
+                            Some(resolve(raw, texcoords.len(), line)?)
+                        }
+                        _ => None,
                     };
-                    if idx < 0 || idx as usize >= positions.len() {
-                        return Err(format!("indeks f di luar jangkauan: {line:?}"));
-                    }
-                    face.push(idx as u32);
+                    face.push((v, vt));
                 }
                 if face.len() < 3 {
                     return Err(format!("face kurang dari 3 vertex: {line:?}"));
                 }
-                if indices.len() + (face.len() - 2) * 3 > MAX_INDICES_PER_OBJECT {
+                total_indices += (face.len() - 2) * 3;
+                if total_indices > MAX_INDICES_PER_OBJECT {
                     return Err(format!("index melebihi batas {MAX_INDICES_PER_OBJECT}"));
                 }
+                let group = groups.last_mut().unwrap();
                 for i in 1..face.len() - 1 {
-                    indices.extend_from_slice(&[face[0], face[i], face[i + 1]]);
+                    group.faces.push([face[0], face[i], face[i + 1]]);
                 }
             }
-            Some("o") if name.is_none() => {
-                let candidate = line[1..].trim();
-                if !candidate.is_empty() && candidate.len() <= MAX_NAME_BYTES {
-                    name = Some(candidate.to_string());
+            Some(kind @ ("o" | "g")) => {
+                let candidate = line[kind.len()..].trim();
+                let name = if !candidate.is_empty() && candidate.len() <= MAX_NAME_BYTES {
+                    Some(candidate.to_string())
+                } else {
+                    None
+                };
+                // Grup baru hanya bila grup sekarang sudah punya face
+                // atau sudah bernama; selain itu ini nama grup awal.
+                let current = groups.last_mut().unwrap();
+                if current.faces.is_empty() && current.name.is_none() {
+                    current.name = name;
+                } else if !(current.faces.is_empty() && current.name == name) {
+                    groups.push(Group { name, faces: Vec::new() });
+                }
+            }
+            Some("usemtl") => {
+                // Nama material jadi nama grup bila grup belum bernama
+                // (membantu pencocokan tekstur per bagian).
+                let candidate = line["usemtl".len()..].trim();
+                let current = groups.last_mut().unwrap();
+                if current.name.is_none()
+                    && !candidate.is_empty()
+                    && candidate.len() <= MAX_NAME_BYTES
+                {
+                    current.name = Some(candidate.to_string());
                 }
             }
             Some("#") if color.is_none() => {
@@ -3000,38 +3308,88 @@ pub fn import_obj(text: &str) -> Result<Object, String> {
                     }
                 }
             }
-            _ => {} // vn/vt/usemtl/mtllib/s/g/komentar lain: abaikan
+            _ => {} // vn/mtllib/s/komentar lain: abaikan
         }
     }
-    if positions.is_empty() || indices.is_empty() {
+    if positions.is_empty() || groups.iter().all(|g| g.faces.is_empty()) {
         return Err("OBJ tanpa vertex/face yang bisa diimpor".into());
     }
-    let colors: Vec<Vec3> = if vertex_colors.iter().any(|c| c.is_some()) {
-        vertex_colors
-            .into_iter()
-            .map(|c| c.unwrap_or([1.0; 3]))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let mut mesh = Mesh {
-        vertices: positions
-            .into_iter()
-            .map(|position| Vertex {
-                position,
-                normal: [0.0; 3],
-            })
-            .collect(),
-        indices,
-        mask: Vec::new(),
-        colors,
-    };
-    mesh.recompute_normals();
-    let mut obj = Object::new(name.unwrap_or_else(|| "Impor".into()), mesh);
-    if let Some(c) = color {
-        obj.color = c;
+    let any_colors = vertex_colors.iter().any(|c| c.is_some());
+    let mut objects = Vec::new();
+    for group in groups.into_iter().filter(|g| !g.faces.is_empty()) {
+        // Pecah vertex per pasangan (v, vt) unik, urutan kemunculan.
+        use std::collections::HashMap;
+        let mut remap: HashMap<Corner, u32> = HashMap::new();
+        let mut vertices: Vec<Vertex> = Vec::new();
+        let mut colors: Vec<Vec3> = Vec::new();
+        let mut uvs: Vec<[f32; 2]> = Vec::new();
+        let group_has_uv = group
+            .faces
+            .iter()
+            .flat_map(|f| f.iter())
+            .any(|(_, vt)| vt.is_some());
+        let mut indices: Vec<u32> = Vec::with_capacity(group.faces.len() * 3);
+        for face in &group.faces {
+            for &(v, vt) in face {
+                let id = *remap.entry((v, vt)).or_insert_with(|| {
+                    vertices.push(Vertex {
+                        position: positions[v as usize],
+                        normal: [0.0; 3],
+                    });
+                    if any_colors {
+                        colors.push(vertex_colors[v as usize].unwrap_or([1.0; 3]));
+                    }
+                    if group_has_uv {
+                        uvs.push(vt.map(|t| texcoords[t as usize]).unwrap_or([0.0; 2]));
+                    }
+                    vertices.len() as u32 - 1
+                });
+                indices.push(id);
+            }
+        }
+        let mut mesh = Mesh {
+            vertices,
+            indices,
+            mask: Vec::new(),
+            colors,
+            uvs,
+        };
+        mesh.recompute_normals();
+        let mut obj = Object::new(group.name.unwrap_or_else(|| "Impor".into()), mesh);
+        if let Some(c) = color {
+            obj.color = c;
+        }
+        objects.push(obj);
     }
-    Ok(obj)
+    Ok(objects)
+}
+
+/// Impor OBJ sebagai SATU objek: semua grup digabung (perilaku lama).
+/// Untuk model multi-bagian bertekstur pakai `import_obj_objects`.
+pub fn import_obj(text: &str) -> Result<Object, String> {
+    let mut objects = import_obj_objects(text)?;
+    if objects.len() == 1 {
+        return Ok(objects.pop().unwrap());
+    }
+    let any_colors = objects.iter().any(|o| o.mesh.has_colors());
+    let any_uvs = objects.iter().any(|o| o.mesh.has_uvs());
+    let mut mesh = Mesh::new();
+    for obj in &objects {
+        let base = mesh.vertices.len() as u32;
+        for (i, v) in obj.mesh.vertices.iter().enumerate() {
+            mesh.vertices.push(*v);
+            if any_colors {
+                mesh.colors.push(obj.mesh.color_at(i, [1.0; 3]));
+            }
+            if any_uvs {
+                mesh.uvs.push(obj.mesh.uv_at(i));
+            }
+        }
+        mesh.indices.extend(obj.mesh.indices.iter().map(|&i| i + base));
+    }
+    let mut merged = Object::new(objects[0].name.clone(), mesh);
+    merged.color = objects[0].color;
+    Ok(merged)
 }
 
 /// Riwayat undo: snapshot scene sebelum perubahan, cap 30.
@@ -3315,7 +3673,7 @@ mod tests {
             .lines()
             .filter(|l| l.starts_with("f "))
             .flat_map(|l| l.split_whitespace().skip(1))
-            .map(|t| t.split("//").next().unwrap().parse::<usize>().unwrap())
+            .map(|t| t.split('/').next().unwrap().parse::<usize>().unwrap())
             .max()
             .unwrap();
         assert_eq!(max_index, total_vertices);
@@ -3533,7 +3891,10 @@ f -4//1 -2//1 -1//1
 ";
         let obj = import_obj(text).expect("impor harus berhasil");
         assert_eq!(obj.name, "Kotak Saya");
-        assert_eq!(obj.mesh.vertices.len(), 4);
+        // Vertex dipecah per (v, vt): face pertama ber-vt, face kedua
+        // tanpa vt -> 4 + 3 vertex unik.
+        assert_eq!(obj.mesh.vertices.len(), 7);
+        assert!(obj.mesh.has_uvs());
         assert_eq!(obj.mesh.triangle_count(), 3);
         // Normal hasil hitung ulang menghadap +Z.
         assert!(obj.mesh.vertices[0].normal[2] > 0.9);
@@ -4453,5 +4814,112 @@ f -4//1 -2//1 -1//1
         let png = encode_png_rgba(200, 200, &big).unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
         assert!(png.len() > big.len(), "stored: sedikit lebih besar dari mentah");
+    }
+
+    #[test]
+    fn import_obj_uv_groups_and_roundtrip() {
+        // Dua grup seperti ekstrak AssetStudio: body + hair, vt penuh.
+        let text = "\
+o hero_body01
+v 0 0 0
+v 1 0 0
+v 1 1 0
+v 0 1 0
+vt 0 0
+vt 1 0
+vt 1 1
+vt 0 1
+f 1/1 2/2 3/3
+f 1/1 3/3 4/4
+o hero_hair
+v 0 2 0
+v 1 2 0
+v 0 3 0
+vt 0.25 0.75
+f 5/5 6/5 7/5
+";
+        let objects = import_obj_objects(text).expect("multi grup");
+        assert_eq!(objects.len(), 2);
+        assert_eq!(objects[0].name, "hero_body01");
+        assert_eq!(objects[1].name, "hero_hair");
+        assert!(objects[0].mesh.has_uvs());
+        assert_eq!(objects[0].mesh.uvs.len(), 4);
+        assert_eq!(objects[0].mesh.uv_at(2), [1.0, 1.0]);
+        // Ekspor -> impor lagi: UV utuh.
+        let mut scene = Scene::new();
+        scene.objects = objects;
+        scene.active = 0;
+        let exported = export_obj(&scene);
+        assert!(exported.contains("vt 0.250000 0.750000"));
+        let again = import_obj_objects(&exported).expect("roundtrip");
+        assert_eq!(again.len(), 2);
+        assert_eq!(again[0].mesh.uvs, scene.objects[0].mesh.uvs);
+        // import_obj gabungan tetap satu objek ber-UV.
+        let merged = import_obj(text).expect("gabungan");
+        assert_eq!(merged.mesh.triangle_count(), 3);
+        assert!(merged.mesh.has_uvs());
+        // vt rusak / di luar jangkauan ditolak.
+        assert!(import_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nf 1/9 2/1 3/1\n").is_err());
+        assert!(import_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nvt NaN 0\nf 1/1 2/1 3/1\n").is_err());
+    }
+
+    #[test]
+    fn save_load_uv_texture_and_old_format() {
+        let mut scene = Scene::new();
+        scene.objects[0].texture = Some(Texture {
+            name: "hero_body01_d.png".into(),
+            encoded: vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4, 5],
+        });
+        let text = save_project(&scene);
+        assert!(text.contains("uvs "));
+        assert!(text.contains("texture 17 hero_body01_d.png 9"));
+        let loaded = load_project(&text).expect("muat bertekstur");
+        assert_eq!(loaded.objects[0].texture, scene.objects[0].texture);
+        assert_eq!(loaded.objects[0].mesh.uvs, scene.objects[0].mesh.uvs);
+        // Format lama tanpa uvs/texture tetap terbaca.
+        let old = "\
+taliat3d-project 1
+active 0
+object 6 Sphere
+position 0.0 0.0 0.0
+rotation 0.0 0.0 0.0
+scale 1.0 1.0 1.0
+color 0.85 0.55 0.35
+vertices 3
+v 0.0 0.0 0.0 0.0 0.0 1.0
+v 1.0 0.0 0.0 0.0 0.0 1.0
+v 0.0 1.0 0.0 0.0 0.0 1.0
+indices 3
+i 0 1 2
+";
+        let loaded = load_project(old).expect("format lama");
+        assert!(loaded.objects[0].mesh.uvs.is_empty());
+        assert!(loaded.objects[0].texture.is_none());
+        // Base64 rusak ditolak, bukan panik.
+        let bad = text.replace("x", "x!");
+        assert!(load_project(&bad).is_err());
+    }
+
+    #[test]
+    fn primitives_and_topology_keep_uvs_parallel() {
+        for mesh in [
+            cube(1.0),
+            uv_sphere(1.0, 8, 6),
+            cylinder(0.5, 1.0, 8),
+            cone(0.5, 1.0, 8),
+            plane(1.0, 2),
+            torus(1.0, 0.3, 8, 6),
+        ] {
+            assert!(mesh.has_uvs());
+            assert_eq!(mesh.uvs.len(), mesh.vertices.len());
+        }
+        let mut scene = Scene::new();
+        scene.subdivide_active().expect("subdivisi");
+        let m = &scene.objects[scene.active].mesh;
+        assert_eq!(m.uvs.len(), m.vertices.len());
+        scene.decimate_active().expect("decimate");
+        let m = &scene.objects[scene.active].mesh;
+        assert_eq!(m.uvs.len(), m.vertices.len());
+        assert!(scene.join_all() || scene.objects.len() == 1);
     }
 }
