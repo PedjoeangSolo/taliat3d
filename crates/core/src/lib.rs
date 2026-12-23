@@ -2073,6 +2073,96 @@ pub fn export_stl(scene: &Scene) -> Vec<u8> {
     out
 }
 
+/// CRC-32 (polinomial PNG) tanpa dependensi luar.
+fn crc32(data: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (i, entry) in table.iter_mut().enumerate() {
+        let mut c = i as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+        *entry = c;
+    }
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc = table[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for chunk in data.chunks(5552) {
+        for &x in chunk {
+            a += x as u32;
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    (b << 16) | a
+}
+
+/// Encode PNG RGBA 8-bit tanpa dependensi luar. IDAT memakai blok
+/// DEFLATE tersimpan (stored, tanpa kompresi): file lebih besar dari
+/// PNG terkompresi, tapi encoder-nya kecil dan pasti benar.
+/// shortcut: tanpa kompresi, ganti encoder ber-DEFLATE bila ukuran
+/// file render mulai mengganggu.
+pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err("ukuran gambar nol".into());
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("ukuran gambar terlalu besar")?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "pixel RGBA {} byte, seharusnya {expected}",
+            rgba.len()
+        ));
+    }
+    // Data mentah: tiap baris diawali byte filter 0 (None).
+    let stride = width as usize * 4;
+    let mut raw = Vec::with_capacity((stride + 1) * height as usize);
+    for row in rgba.chunks_exact(stride) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    // Stream zlib: header + blok stored maks 65535 byte + Adler-32.
+    let mut idat = Vec::with_capacity(raw.len() + raw.len() / 65535 * 5 + 6);
+    idat.extend_from_slice(&[0x78, 0x01]);
+    let mut chunks = raw.chunks(65535).peekable();
+    while let Some(chunk) = chunks.next() {
+        idat.push(if chunks.peek().is_none() { 1 } else { 0 });
+        let len = chunk.len() as u16;
+        idat.extend_from_slice(&len.to_le_bytes());
+        idat.extend_from_slice(&(!len).to_le_bytes());
+        idat.extend_from_slice(chunk);
+    }
+    idat.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc_data = Vec::with_capacity(4 + data.len());
+        crc_data.extend_from_slice(kind);
+        crc_data.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+    }
+    let mut out = Vec::with_capacity(idat.len() + 64);
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA, tanpa interlace
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &idat);
+    chunk(&mut out, b"IEND", &[]);
+    Ok(out)
+}
+
 /// Encode base64 standar (dengan padding) tanpa dependensi luar.
 fn base64_encode(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -4307,5 +4397,61 @@ f -4//1 -2//1 -1//1
         assert!(scene.rig.as_ref().unwrap().is_posed());
         // Tanpa rig preset menolak.
         assert!(!Scene::new().preset_walk());
+    }
+
+    #[test]
+    fn png_encoder_writes_valid_chunks_and_pixels() {
+        // 2x2: merah, hijau / biru, putih.
+        let rgba: [u8; 16] = [
+            255, 0, 0, 255, 0, 255, 0, 255, //
+            0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let png = encode_png_rgba(2, 2, &rgba).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        // Jalan menyusuri chunk: tipe, CRC cocok, IHDR benar.
+        let mut pos = 8;
+        let mut idat: Vec<u8> = Vec::new();
+        let mut kinds: Vec<&[u8]> = Vec::new();
+        while pos < png.len() {
+            let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+            let kind = &png[pos + 4..pos + 8];
+            let data = &png[pos + 8..pos + 8 + len];
+            let crc = u32::from_be_bytes(png[pos + 8 + len..pos + 12 + len].try_into().unwrap());
+            assert_eq!(crc, crc32(&png[pos + 4..pos + 8 + len]), "CRC {kind:?}");
+            kinds.push(kind);
+            if kind == b"IHDR" {
+                assert_eq!(u32::from_be_bytes(data[0..4].try_into().unwrap()), 2);
+                assert_eq!(u32::from_be_bytes(data[4..8].try_into().unwrap()), 2);
+                assert_eq!(&data[8..13], &[8, 6, 0, 0, 0]);
+            }
+            if kind == b"IDAT" {
+                idat.extend_from_slice(data);
+            }
+            pos += 12 + len;
+        }
+        assert_eq!(kinds, [b"IHDR".as_slice(), b"IDAT".as_slice(), b"IEND".as_slice()]);
+        // IDAT = zlib blok stored: bongkar dan bandingkan pixel + filter.
+        assert_eq!(&idat[..2], &[0x78, 0x01]);
+        assert_eq!(idat[2], 1, "satu blok stored terakhir");
+        let len = u16::from_le_bytes(idat[3..5].try_into().unwrap()) as usize;
+        assert_eq!(len, 18, "2 baris x (1 filter + 8 byte)");
+        assert_eq!(u16::from_le_bytes(idat[5..7].try_into().unwrap()), !(len as u16));
+        let raw = &idat[7..7 + len];
+        assert_eq!(raw[0], 0);
+        assert_eq!(&raw[1..9], &rgba[..8]);
+        assert_eq!(raw[9], 0);
+        assert_eq!(&raw[10..18], &rgba[8..]);
+        assert_eq!(
+            u32::from_be_bytes(idat[7 + len..11 + len].try_into().unwrap()),
+            adler32(raw)
+        );
+        // Input salah ditolak, bukan panik.
+        assert!(encode_png_rgba(0, 2, &rgba).is_err());
+        assert!(encode_png_rgba(2, 2, &rgba[..8]).is_err());
+        // Gambar lebih besar dari satu blok stored tetap valid strukturnya.
+        let big = vec![128u8; 200 * 200 * 4];
+        let png = encode_png_rgba(200, 200, &big).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert!(png.len() > big.len(), "stored: sedikit lebih besar dari mentah");
     }
 }
