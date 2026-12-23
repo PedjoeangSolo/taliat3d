@@ -473,12 +473,6 @@ impl Gfx {
 
     fn rebuild_objects(&mut self, scene: &Scene) {
         use wgpu::util::DeviceExt;
-        const PALETTE: [[f32; 3]; 4] = [
-            [0.85, 0.55, 0.35], // tanah liat
-            [0.45, 0.65, 0.85],
-            [0.55, 0.8, 0.5],
-            [0.8, 0.6, 0.85],
-        ];
         // Jalur cepat sculpt/transform: jumlah objek & vertex/index tidak
         // berubah, cukup tulis ulang isi buffer vertex (tanpa alokasi baru).
         if self.objects.len() == scene.objects.len()
@@ -487,8 +481,8 @@ impl Gfx {
                     && b.indices_copy == o.mesh.indices
             })
         {
-            for (i, (buffers, obj)) in self.objects.iter().zip(&scene.objects).enumerate() {
-                let color = PALETTE[i % PALETTE.len()];
+            for (buffers, obj) in self.objects.iter().zip(&scene.objects) {
+                let color = obj.color;
                 let vertices: Vec<GpuVertex> = obj
                     .mesh
                     .vertices
@@ -507,9 +501,8 @@ impl Gfx {
         self.objects = scene
             .objects
             .iter()
-            .enumerate()
-            .map(|(i, obj)| {
-                let color = PALETTE[i % PALETTE.len()];
+            .map(|obj| {
+                let color = obj.color;
                 let vertices: Vec<GpuVertex> = obj
                     .mesh
                     .vertices
@@ -784,8 +777,8 @@ impl App {
         let radius = self.brush_radius / avg_scale.max(1e-6);
         let world_hit = taliat3d_core::transform_point(obj, hit);
         let (center, strength, grab_delta) = match self.brush {
-            Brush::Draw => (hit, self.brush_strength * 0.12, [0.0; 3]),
-            Brush::Smooth => (hit, self.brush_strength, [0.0; 3]),
+            Brush::Draw | Brush::Inflate => (hit, self.brush_strength * 0.12, [0.0; 3]),
+            Brush::Smooth | Brush::Flatten => (hit, self.brush_strength, [0.0; 3]),
             Brush::Grab => {
                 let center = *self.grab_center.get_or_insert(hit);
                 let delta_world = match self.grab_prev_world {
@@ -875,6 +868,21 @@ fn ui(
                     Err(e) => format!("Ekspor gagal: {e}"),
                 };
             }
+            if ui.button("Impor OBJ").clicked() {
+                match read_file("taliat3d.obj") {
+                    Ok((path, text)) => match taliat3d_core::import_obj(&text) {
+                        Ok(obj) => {
+                            history.push(scene);
+                            let name = obj.name.clone();
+                            scene.add_imported(obj);
+                            changed = true;
+                            *status = format!("OBJ diimpor sebagai {name}: {}", path.display());
+                        }
+                        Err(e) => *status = format!("File OBJ rusak: {e}"),
+                    },
+                    Err(e) => *status = format!("Impor gagal: {e}"),
+                }
+            }
             if ui.button("Simpan").clicked() {
                 *status =
                     match write_file("taliat3d-project.txt", &taliat3d_core::save_project(scene))
@@ -913,6 +921,21 @@ fn ui(
                 scene.add_cube();
                 changed = true;
             }
+            if ui.button("+ Cylinder").clicked() {
+                history.push(scene);
+                scene.add_cylinder();
+                changed = true;
+            }
+            if ui.button("+ Cone").clicked() {
+                history.push(scene);
+                scene.add_cone();
+                changed = true;
+            }
+            if ui.button("+ Plane").clicked() {
+                history.push(scene);
+                scene.add_plane();
+                changed = true;
+            }
             if ui.button("Ganti objek").clicked() {
                 scene.cycle_active();
                 changed = true;
@@ -922,13 +945,40 @@ fn ui(
                 scene.delete_active();
                 changed = true;
             }
-            let active = &scene.objects[scene.active];
-            ui.label(format!(
-                "Aktif: {} ({}/{})",
-                active.name,
-                scene.active + 1,
-                scene.objects.len()
-            ));
+        });
+        // Daftar objek: tap nama untuk menjadikannya aktif.
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Objek:");
+            for i in 0..scene.objects.len() {
+                let name = scene.objects[i].name.clone();
+                if ui.selectable_label(i == scene.active, name).clicked() && i != scene.active {
+                    scene.active = i;
+                    changed = true;
+                }
+            }
+        });
+        // Warna material objek aktif: preset sekali tap.
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Warna:");
+            for (name, rgb) in taliat3d_core::COLOR_PRESETS {
+                let fill = egui::Color32::from_rgb(
+                    (rgb[0] * 255.0) as u8,
+                    (rgb[1] * 255.0) as u8,
+                    (rgb[2] * 255.0) as u8,
+                );
+                let selected = scene.objects[scene.active].color == rgb;
+                let button = egui::Button::new(name).fill(fill);
+                let button = if selected {
+                    button.stroke(egui::Stroke::new(2.0_f32, egui::Color32::WHITE))
+                } else {
+                    button
+                };
+                if ui.add(button).clicked() && !selected {
+                    history.push(scene);
+                    scene.active_mut().color = rgb;
+                    changed = true;
+                }
+            }
         });
 
         match mode {
@@ -937,6 +987,8 @@ fn ui(
                     ui.selectable_value(brush, Brush::Draw, "Draw");
                     ui.selectable_value(brush, Brush::Smooth, "Smooth");
                     ui.selectable_value(brush, Brush::Grab, "Grab");
+                    ui.selectable_value(brush, Brush::Inflate, "Inflate");
+                    ui.selectable_value(brush, Brush::Flatten, "Flatten");
                 });
                 ui.add(egui::Slider::new(brush_radius, 0.05..=1.2).text("Ukuran brush"));
                 ui.add(egui::Slider::new(brush_strength, 0.02..=1.0).text("Kekuatan"));
