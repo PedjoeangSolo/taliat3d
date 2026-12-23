@@ -323,6 +323,9 @@ impl Object {
     }
 }
 
+/// Batas jumlah vertex hasil subdivisi satu objek (jaga RAM/performa HP).
+pub const MAX_SUBDIVIDE_VERTICES: usize = 250_000;
+
 /// Scene: daftar objek + indeks objek aktif. Selalu minimal satu objek
 /// lewat API ini (delete_active menolak menghapus yang terakhir).
 #[derive(Debug, Clone, PartialEq)]
@@ -417,6 +420,58 @@ impl Scene {
     pub fn active_mut(&mut self) -> &mut Object {
         &mut self.objects[self.active]
     }
+
+    /// Subdivisi mesh objek aktif: tiap segitiga jadi 4 memakai titik
+    /// tengah edge bersama (satu vertex per pasangan indeks terurut,
+    /// jadi edge yang dipakai dua segitiga tidak retak), posisi titik
+    /// tengah = rata-rata kedua ujung, normal dihitung ulang.
+    /// Mengembalikan total jumlah vertex sesudah subdivisi. Bila hasil
+    /// melebihi MAX_SUBDIVIDE_VERTICES, ditolak tanpa mengubah mesh.
+    pub fn subdivide_active(&mut self) -> Result<usize, String> {
+        if self.active >= self.objects.len() {
+            return Err("Subdivisi ditolak: tidak ada objek aktif.".into());
+        }
+        let mesh = &mut self.objects[self.active].mesh;
+        // Edge unik terurut: sekaligus hitungan hasil untuk cek batas
+        // sebelum mesh diubah, dan tabel lookup titik tengah.
+        let mut edges: Vec<(u32, u32)> = Vec::with_capacity(mesh.indices.len());
+        for tri in mesh.indices.chunks_exact(3) {
+            for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                edges.push(if a < b { (a, b) } else { (b, a) });
+            }
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        let total = mesh.vertices.len() + edges.len();
+        if total > MAX_SUBDIVIDE_VERTICES {
+            return Err(format!(
+                "Subdivisi ditolak: hasilnya {total} vertex, melebihi batas {MAX_SUBDIVIDE_VERTICES} vertex."
+            ));
+        }
+        let base = mesh.vertices.len() as u32;
+        let midpoint = |a: u32, b: u32| {
+            let key = if a < b { (a, b) } else { (b, a) };
+            base + edges.binary_search(&key).unwrap() as u32
+        };
+        let mut vertices = mesh.vertices.clone();
+        for &(a, b) in &edges {
+            let (va, vb) = (mesh.vertices[a as usize], mesh.vertices[b as usize]);
+            vertices.push(Vertex {
+                position: scale_vec(add(va.position, vb.position), 0.5),
+                normal: scale_vec(add(va.normal, vb.normal), 0.5),
+            });
+        }
+        let mut indices = Vec::with_capacity(mesh.indices.len() * 4);
+        for tri in mesh.indices.chunks_exact(3) {
+            let (a, b, c) = (tri[0], tri[1], tri[2]);
+            let (ab, bc, ca) = (midpoint(a, b), midpoint(b, c), midpoint(c, a));
+            indices.extend_from_slice(&[a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca]);
+        }
+        mesh.vertices = vertices;
+        mesh.indices = indices;
+        mesh.recompute_normals();
+        Ok(total)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -426,6 +481,7 @@ pub enum Brush {
     Grab,
     Inflate,
     Flatten,
+    Crease,
 }
 
 /// Raycast segitiga dua sisi (Möller–Trumbore). Mengembalikan
@@ -486,6 +542,9 @@ fn brush_normal(mesh: &Mesh, center: Vec3, radius: f32) -> Vec3 {
 /// Grab: geser sebesar `grab_delta`.
 /// Inflate: geser sepanjang normal tiap vertex (mengembang, strength boleh negatif).
 /// Flatten: proyeksikan ke bidang singgung di `center`, strength 0..1.
+/// Crease: seperti Flatten, tapi sekaligus ditekan ke dalam sepanjang
+/// -normal rata-rata sedalam strength * radius * 0.2 di pusat brush,
+/// strength 0..1; hasilnya lekukan tajam di garis stroke.
 /// Normal dihitung ulang di akhir.
 pub fn sculpt(
     mesh: &mut Mesh,
@@ -528,6 +587,23 @@ pub fn sculpt(
                         // Jarak bertanda ke bidang singgung di center.
                         let d = dot(sub(v.position, center), n);
                         v.position = sub(v.position, scale_vec(n, d * strength * f));
+                    }
+                }
+            }
+        }
+        Brush::Crease => {
+            let n = brush_normal(mesh, center, radius);
+            if length(n) > 0.0 {
+                let strength = strength.clamp(0.0, 1.0);
+                for v in &mut mesh.vertices {
+                    let f = falloff(length(sub(v.position, center)), radius);
+                    if f > 0.0 {
+                        // Tarik ke bidang singgung (d -> 0) sekaligus tekan
+                        // ke dalam: pusat (f=1, d=0) tenggelam paling dalam,
+                        // tepi brush nyaris hanya diratakan.
+                        let d = dot(sub(v.position, center), n);
+                        let depth = d + radius * 0.2;
+                        v.position = sub(v.position, scale_vec(n, depth * strength * f));
                     }
                 }
             }
@@ -1483,5 +1559,78 @@ f -4//1 -2//1 -1//1
         assert!(import_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2\n").is_err());
         assert!(import_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n").is_err());
         assert!(import_obj("v 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").is_err());
+    }
+
+    #[test]
+    fn subdivide_cube_counts_shared_midpoints_unit_normals() {
+        let mut scene = Scene::new();
+        scene.objects[0].mesh = cube(2.0); // 24 vertex, 12 segitiga
+        // Edge unik per indeks: 6 muka * (4 tepi + 1 diagonal) = 30.
+        let total = scene.subdivide_active().expect("subdivisi cube");
+        assert_eq!(total, 24 + 30);
+        let m = &scene.objects[0].mesh;
+        assert_eq!(m.vertices.len(), 54);
+        assert_eq!(m.indices.len(), 36 * 4);
+        assert_eq!(m.triangle_count(), 48);
+        assert!(m.indices.iter().all(|&i| (i as usize) < m.vertices.len()));
+        for v in &m.vertices {
+            assert_approx(length(v.normal), 1.0);
+        }
+        let count_at = |p: Vec3| m.vertices.iter().filter(|v| v.position == p).count();
+        // Titik tengah diagonal muka +Z dipakai bersama 2 segitiga muka
+        // itu: tepat satu vertex, tidak diduplikat per segitiga.
+        assert_eq!(count_at([0.0, 0.0, 1.0]), 1);
+        // Titik tengah edge geometris cube ada di 2 muka yang vertexnya
+        // memang terduplikat sejak awal (normal datar): dua salinan di
+        // posisi persis sama, jadi seam tidak retak.
+        assert_eq!(count_at([1.0, 0.0, 1.0]), 2);
+        // Mesh berindeks bersama (plane 1x1): 4 vertex + 5 edge = 9,
+        // titik tengah diagonal bersama tepat satu.
+        let mut scene = Scene::new();
+        scene.objects[0].mesh = plane(2.0, 1);
+        assert_eq!(scene.subdivide_active().expect("subdivisi plane"), 9);
+        let m = &scene.objects[0].mesh;
+        assert_eq!(m.triangle_count(), 8);
+        assert_eq!(m.vertices.iter().filter(|v| v.position == [0.0; 3]).count(), 1);
+    }
+
+    #[test]
+    fn subdivide_rejected_over_limit_mesh_unchanged() {
+        let mut scene = Scene::new();
+        // 301^2 vertex + 270.600 edge unik = 361.201 > batas 250.000.
+        scene.objects[0].mesh = plane(2.2, 300);
+        let before = scene.objects[0].mesh.clone();
+        let err = scene.subdivide_active().unwrap_err();
+        assert!(err.contains("Subdivisi ditolak"), "{err}");
+        assert!(err.contains(&MAX_SUBDIVIDE_VERTICES.to_string()), "{err}");
+        assert_eq!(scene.objects[0].mesh, before);
+    }
+
+    #[test]
+    fn sculpt_crease_cuts_inward_groove() {
+        let mut m = uv_sphere(1.0, 48, 32);
+        let top = nearest_vertex(&m, [0.0, 0.0, 1.0]);
+        let side = nearest_vertex(&m, [0.4, 0.0, 0.9165]);
+        let bottom = nearest_vertex(&m, [0.0, 0.0, -1.0]);
+        let (top_before, side_before, bottom_before) = (
+            m.vertices[top].position,
+            m.vertices[side].position,
+            m.vertices[bottom].position,
+        );
+        sculpt(&mut m, [0.0, 0.0, 1.0], 0.5, 1.0, Brush::Crease, [0.0; 3]);
+        // Pusat bergerak ke dalam searah -normal rata-rata (~-Z):
+        // tenggelam di bawah bidang singgung z=1.
+        assert!(
+            m.vertices[top].position[2] < top_before[2] - 0.05,
+            "{:?}",
+            m.vertices[top].position
+        );
+        assert!(m.vertices[top].position[0].abs() < 0.02);
+        assert!(m.vertices[top].position[1].abs() < 0.02);
+        // Dekat tepi brush gerakannya jauh lebih kecil (falloff).
+        let side_dz = (m.vertices[side].position[2] - side_before[2]).abs();
+        assert!(side_dz < 0.02, "side_dz={side_dz}");
+        // Vertex jauh di luar radius tidak berubah sama sekali.
+        assert_eq!(m.vertices[bottom].position, bottom_before);
     }
 }
