@@ -7,7 +7,18 @@ Aplikasi Android modeling + sculpting 3D di HP, full Rust — singkatan dari
 kelas Helio G99. Hasil kerja bisa diekspor (OBJ/STL/glTF) dan dilanjutkan di
 Blender desktop.
 
-Status: **v1.1 — perbaikan UI dari screenshot HP: panel atas ringkas
+Status: **v1.6.0 — server MCP tertanam di aplikasi (toggle File >
+Server MCP, default mati, token wajib) di atas v1.5.1 kualitas+bukti: inisialisasi grafis async di
+thread pekerja (startup tidak memblokir UI/input, anti dialog ANR di
+GPU lambat), tekstur diffuse sRGB + mipmap trilinear, dan smoke test
+emulator yang menunggu frame pertama, menggagalkan dialog ANR, serta
+mengimpor kubus bertekstur dan memverifikasi teksturnya terlihat di
+screenshot**. Di atas v1.5 tekstur (impor OBJ+PNG/JPG multi-file,
+tekstur per bagian) dan v1.4 UI ala Blender (landscape/portrait
+mengikuti sistem); tampilan bertekstur v1.5 belum terbukti screenshot
+emulator (dialog ANR SwiftShader) dan belum ada hasil tes v1.5 di HP
+pemilik — v1.5.1 dibuat untuk membuktikan keduanya. Riwayat lama:
+v1.1 — perbaikan UI dari screenshot HP: panel atas ringkas
 (mode satu baris gulir, menu File terlipat), panel bawah bisa
 dilipat (Sembunyi/Tampil) dan maks 45% layar dengan scroll internal,
 viewport selalu minimal 40% layar, gizmo/tulang hanya digambar di
@@ -29,6 +40,61 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
 3. Install di HP Android arm64 (minSdk 26 / Android 8+). Ini APK debug
    untuk install manual, bukan rilis Play Store; Android akan minta izin
    install dari sumber ini.
+
+
+## Server MCP (v1.6)
+
+AI bisa membuat/mengubah bentuk 3D langsung di scene yang sedang
+dibuka, hasilnya terlihat real-time di layar. Servernya jalan di
+dalam aplikasi di HP ini — bukan VPS, bukan server internet publik.
+
+1. Buka menu **File** → bagian **Server MCP** → tap toggle untuk
+   menyalakan. Status menunjukkan alamat + port (8765, endpoint
+   `/mcp`). Alamat Tailscale (100.x) mungkin tidak terdeteksi
+   otomatis; lihat aplikasi Tailscale untuk alamatnya, port dan
+   endpoint sama.
+2. Salin **token akses** yang ditampilkan (tombol Salin token).
+   Semua request tanpa token yang benar ditolak (401). Tombol Buat
+   ulang token mengganti token dan token lama langsung tidak berlaku.
+3. Hubungkan klien MCP (streamable HTTP) ke alamat itu, contoh
+   konfigurasi:
+
+```json
+{
+  "mcpServers": {
+    "taliat3d": {
+      "type": "http",
+      "url": "http://100.x.y.z:8765/mcp",
+      "headers": { "Authorization": "Bearer TOKEN_DARI_APLIKASI" }
+    }
+  }
+}
+```
+
+Contoh curl (initialize, lalu tambah kubus):
+
+```bash
+curl -s http://100.x.y.z:8765/mcp \
+  -H "Authorization: Bearer TOKEN_DARI_APLIKASI" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'
+
+curl -s http://100.x.y.z:8765/mcp \
+  -H "Authorization: Bearer TOKEN_DARI_APLIKASI" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_primitive","arguments":{"type":"cube","position":[2,0.5,0],"color":[1,0,0]}}}'
+```
+
+Tools: `scene_info`, `add_primitive`
+(cube/sphere/cylinder/cone/plane/torus), `set_transform`,
+`set_color`, `duplicate_object`, `delete_object`, `select_object`,
+`sculpt`, `undo`, `export_obj`, `save_draft`. Setiap mutasi satu
+langkah undo di aplikasi.
+
+**Peringatan keamanan:** server hanya jalan saat toggle menyala dan
+aplikasi di depan, tapi siapa pun di jaringan yang sama yang tahu
+token bisa mengubah scene. Hanya nyalakan di jaringan tepercaya /
+Tailscale, jangan bagikan token, dan matikan bila tidak dipakai.
 
 ## Cara pakai dasar
 

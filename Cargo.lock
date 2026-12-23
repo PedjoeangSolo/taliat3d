@@ -2164,7 +2164,7 @@ dependencies = [
 
 [[package]]
 name = "taliat3d-app"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "android-activity",
  "bytemuck",
@@ -2180,11 +2180,11 @@ dependencies = [
 
 [[package]]
 name = "taliat3d-core"
-version = "1.5.0"
+version = "1.6.0"
 
 [[package]]
 name = "taliat3d-ffi"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "jni 0.21.1",
  "taliat3d-core",
