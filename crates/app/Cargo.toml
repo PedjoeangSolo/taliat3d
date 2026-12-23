@@ -19,6 +19,8 @@ egui-wgpu = "=0.31.1"
 egui-winit = "=0.31.1"
 bytemuck = { version = "=1.21.0", features = ["derive"] }
 pollster = "=0.4.0"
+# Dekode tekstur diffuse PNG/JPG (fitur minimal saja).
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { version = "=0.30.9", features = ["android-game-activity"] }
