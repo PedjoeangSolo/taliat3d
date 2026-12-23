@@ -23,6 +23,10 @@ pub struct Mesh {
     /// Kosong = belum ada mask (lazy, hemat memori/file); bila terisi
     /// panjangnya harus sama dengan `vertices`.
     pub mask: Vec<f32>,
+    /// Warna vertex paint per-vertex RGB 0..1. Kosong = belum dicat
+    /// (render memakai warna material objek); bila terisi panjangnya
+    /// harus sama dengan `vertices`.
+    pub colors: Vec<Vec3>,
 }
 
 impl Mesh {
@@ -52,6 +56,25 @@ impl Mesh {
     /// Jumlah vertex dengan mask > 0.
     pub fn masked_count(&self) -> usize {
         self.mask.iter().filter(|&&m| m > 0.0).count()
+    }
+
+    /// Warna vertex `i`, atau `fallback` (warna material objek) bila
+    /// vertex belum dicat.
+    pub fn color_at(&self, i: usize, fallback: Vec3) -> Vec3 {
+        self.colors.get(i).copied().unwrap_or(fallback)
+    }
+
+    /// Pastikan vec warna ada sepanjang vertices, diisi `base` untuk
+    /// vertex yang belum punya warna cat.
+    pub fn ensure_colors(&mut self, base: Vec3) {
+        if self.colors.len() != self.vertices.len() {
+            self.colors.resize(self.vertices.len(), base);
+        }
+    }
+
+    /// True bila mesh punya warna cat per-vertex.
+    pub fn has_colors(&self) -> bool {
+        self.colors.len() == self.vertices.len() && !self.colors.is_empty()
     }
 
     /// Jumlah segitiga.
@@ -547,6 +570,146 @@ impl Scene {
         true
     }
 
+    /// Template karakter siap sculpt: Kepala, Badan, Lengan Kiri/Kanan,
+    /// Kaki Kiri/Kanan sebagai objek terpisah bernama jelas, tersusun
+    /// tegak di titik asal. Kepala jadi objek aktif. Mengembalikan
+    /// jumlah objek yang ditambahkan (6). Symmetry X disarankan menyala
+    /// (diatur pemanggil/UI).
+    pub fn add_character(&mut self) -> usize {
+        // (nama, mesh, posisi, rotasi, skala, warna)
+        let skin = [0.92, 0.72, 0.58];
+        let shirt = [0.35, 0.55, 0.85];
+        let pants = [0.3, 0.32, 0.45];
+        let parts: [(&str, Mesh, Vec3, Vec3, Vec3, Vec3); 6] = [
+            ("Kepala", uv_sphere(0.55, 48, 32), [0.0, 1.55, 0.0], [0.0; 3], [0.9, 1.05, 0.95], skin),
+            ("Badan", uv_sphere(0.62, 40, 28), [0.0, 0.55, 0.0], [0.0; 3], [1.05, 1.25, 0.75], shirt),
+            ("Lengan Kiri", cylinder(0.17, 1.05, 24), [-0.78, 0.62, 0.0], [0.0, 0.0, 0.35], [1.0; 3], skin),
+            ("Lengan Kanan", cylinder(0.17, 1.05, 24), [0.78, 0.62, 0.0], [0.0, 0.0, -0.35], [1.0; 3], skin),
+            ("Kaki Kiri", cylinder(0.21, 1.0, 24), [-0.3, -0.72, 0.0], [0.0; 3], [1.0; 3], pants),
+            ("Kaki Kanan", cylinder(0.21, 1.0, 24), [0.3, -0.72, 0.0], [0.0; 3], [1.0; 3], pants),
+        ];
+        let first = self.objects.len();
+        for (base, mesh, position, rotation, scale, color) in parts {
+            let name = self.unique_name(base);
+            let mut obj = Object::new(name, mesh);
+            obj.position = position;
+            obj.rotation = rotation;
+            obj.scale = scale;
+            obj.color = color;
+            self.objects.push(obj);
+        }
+        self.active = first; // Kepala
+        6
+    }
+
+    /// Detail- (decimation sederhana): gabungkan vertex yang jatuh di
+    /// sel grid yang sama (ukuran sel dari diagonal bounding box),
+    /// buang segitiga degenerat/duplikat, normal dihitung ulang.
+    /// Warna cat dirata-rata, mask diambil terbesar. Ini penggabungan
+    /// vertex kasar, BUKAN edge-collapse cerdas: detail halus bisa
+    /// hilang, jadi bisa di-undo. Ditolak tanpa mengubah mesh bila
+    /// hasilnya tidak lebih kecil atau segitiga habis.
+    pub fn decimate_active(&mut self) -> Result<usize, String> {
+        if self.active >= self.objects.len() {
+            return Err("Detail- ditolak: tidak ada objek aktif.".into());
+        }
+        let mesh = &self.objects[self.active].mesh;
+        if mesh.vertices.len() < 8 || mesh.indices.is_empty() {
+            return Err("Detail- ditolak: mesh terlalu kecil.".into());
+        }
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for v in &mesh.vertices {
+            for k in 0..3 {
+                min[k] = min[k].min(v.position[k]);
+                max[k] = max[k].max(v.position[k]);
+            }
+        }
+        let diag = length(sub(max, min));
+        if !(diag > 0.0) {
+            return Err("Detail- ditolak: mesh tanpa volume.".into());
+        }
+        let cell = diag / 16.0;
+        use std::collections::HashMap;
+        let mut cluster_of: Vec<u32> = Vec::with_capacity(mesh.vertices.len());
+        let mut sums: Vec<(Vec3, Vec3, f32, u32)> = Vec::new(); // pos, warna, mask maks, hitungan
+        let mut by_cell: HashMap<(i64, i64, i64), u32> = HashMap::new();
+        for (i, v) in mesh.vertices.iter().enumerate() {
+            let key = (
+                ((v.position[0] - min[0]) / cell).floor() as i64,
+                ((v.position[1] - min[1]) / cell).floor() as i64,
+                ((v.position[2] - min[2]) / cell).floor() as i64,
+            );
+            let id = *by_cell.entry(key).or_insert_with(|| {
+                sums.push(([0.0; 3], [0.0; 3], 0.0, 0));
+                sums.len() as u32 - 1
+            });
+            let entry = &mut sums[id as usize];
+            entry.0 = add(entry.0, v.position);
+            entry.1 = add(entry.1, mesh.color_at(i, [1.0; 3]));
+            entry.2 = entry.2.max(mesh.mask_at(i));
+            entry.3 += 1;
+            cluster_of.push(id);
+        }
+        if sums.len() >= mesh.vertices.len() {
+            return Err("Detail- ditolak: vertex sudah terlalu jarang.".into());
+        }
+        let mut indices: Vec<u32> = Vec::new();
+        let mut seen: Vec<(u32, u32, u32)> = Vec::new();
+        for tri in mesh.indices.chunks_exact(3) {
+            let t = (
+                cluster_of[tri[0] as usize],
+                cluster_of[tri[1] as usize],
+                cluster_of[tri[2] as usize],
+            );
+            if t.0 == t.1 || t.1 == t.2 || t.0 == t.2 {
+                continue;
+            }
+            let mut sorted = [t.0, t.1, t.2];
+            sorted.sort_unstable();
+            seen.push((sorted[0], sorted[1], sorted[2]));
+            indices.extend_from_slice(&[t.0, t.1, t.2]);
+        }
+        // Buang segitiga duplikat (himpunan vertex sama) dari belakang.
+        let mut deduped: Vec<u32> = Vec::with_capacity(indices.len());
+        let mut kept: Vec<(u32, u32, u32)> = Vec::new();
+        for (tri, key) in indices.chunks_exact(3).zip(&seen) {
+            if !kept.contains(key) {
+                kept.push(*key);
+                deduped.extend_from_slice(tri);
+            }
+        }
+        if deduped.is_empty() {
+            return Err("Detail- ditolak: semua segitiga runtuh.".into());
+        }
+        let had_colors = mesh.has_colors();
+        let mut new_mesh = Mesh {
+            vertices: sums
+                .iter()
+                .map(|(pos, _, _, n)| Vertex {
+                    position: scale_vec(*pos, 1.0 / *n as f32),
+                    normal: [0.0; 3],
+                })
+                .collect(),
+            indices: deduped,
+            mask: sums.iter().map(|e| e.2).collect(),
+            colors: if had_colors {
+                sums.iter()
+                    .map(|(_, c, _, n)| scale_vec(*c, 1.0 / *n as f32))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        };
+        if new_mesh.mask.iter().all(|&m| m == 0.0) {
+            new_mesh.mask.clear();
+        }
+        new_mesh.recompute_normals();
+        let total = new_mesh.vertices.len();
+        self.objects[self.active].mesh = new_mesh;
+        Ok(total)
+    }
+
     /// Hapus objek aktif; objek terakhir tidak pernah dihapus.
     pub fn delete_active(&mut self) {
         if self.objects.len() <= 1 || self.active >= self.objects.len() {
@@ -604,9 +767,17 @@ impl Scene {
         // Mask titik tengah = rata-rata mask kedua ujung (tetap kosong
         // bila mesh belum punya mask).
         let mut mask = mesh.mask.clone();
+        let mut colors = mesh.colors.clone();
         for &(a, b) in &edges {
             if !mask.is_empty() {
                 mask.push((mesh.mask_at(a as usize) + mesh.mask_at(b as usize)) * 0.5);
+            }
+            if !colors.is_empty() {
+                let (ca, cb) = (
+                    mesh.color_at(a as usize, [1.0; 3]),
+                    mesh.color_at(b as usize, [1.0; 3]),
+                );
+                colors.push(scale_vec(add(ca, cb), 0.5));
             }
             let (va, vb) = (mesh.vertices[a as usize], mesh.vertices[b as usize]);
             vertices.push(Vertex {
@@ -623,6 +794,7 @@ impl Scene {
         mesh.vertices = vertices;
         mesh.indices = indices;
         mesh.mask = mask;
+        mesh.colors = colors;
         mesh.recompute_normals();
         Ok(total)
     }
@@ -662,6 +834,7 @@ impl Scene {
         }
         let active = &self.objects[self.active];
         let (name, color) = (active.name.clone(), active.color);
+        let any_colors = self.objects.iter().any(|o| o.mesh.has_colors());
         let mut mesh = Mesh::new();
         for obj in &self.objects {
             let base = mesh.vertices.len() as u32;
@@ -677,6 +850,9 @@ impl Scene {
                     normal: normalize(rotate(scaled, obj.rotation)),
                 });
                 mesh.mask.push(obj.mesh.mask_at(i));
+                if any_colors {
+                    mesh.colors.push(obj.mesh.color_at(i, obj.color));
+                }
             }
             mesh.indices
                 .extend(obj.mesh.indices.iter().map(|&i| i + base));
@@ -1071,6 +1247,79 @@ pub fn paint_mask(mesh: &mut Mesh, center: Vec3, radius: f32, strength: f32) {
     }
 }
 
+/// Usap vertex paint: campur warna vertex ke `color` sebesar
+/// falloff * strength (strength 0..1). Vertex yang belum dicat mulai
+/// dari `base` (warna material objek). Mask menghormati cat juga:
+/// vertex termask penuh tidak berubah warna.
+pub fn paint_color(
+    mesh: &mut Mesh,
+    center: Vec3,
+    radius: f32,
+    strength: f32,
+    color: Vec3,
+    base: Vec3,
+) {
+    paint_color_centers(mesh, &[center], radius, strength, color, base);
+}
+
+/// Seperti `paint_color`, tapi stroke dicerminkan terhadap bidang
+/// X=0 lokal (Symmetry X). Bobot diambil terbesar dari kedua pusat,
+/// jadi hasilnya persis simetris walau daerahnya tumpang tindih.
+pub fn paint_color_mirrored_x(
+    mesh: &mut Mesh,
+    center: Vec3,
+    radius: f32,
+    strength: f32,
+    color: Vec3,
+    base: Vec3,
+) {
+    paint_color_centers(
+        mesh,
+        &[center, [-center[0], center[1], center[2]]],
+        radius,
+        strength,
+        color,
+        base,
+    );
+}
+
+fn paint_color_centers(
+    mesh: &mut Mesh,
+    centers: &[Vec3],
+    radius: f32,
+    strength: f32,
+    color: Vec3,
+    base: Vec3,
+) {
+    if radius <= 0.0 {
+        return;
+    }
+    mesh.ensure_colors(base);
+    let strength = strength.clamp(0.0, 1.0);
+    let color = [
+        color[0].clamp(0.0, 1.0),
+        color[1].clamp(0.0, 1.0),
+        color[2].clamp(0.0, 1.0),
+    ];
+    for i in 0..mesh.vertices.len() {
+        let pos = mesh.vertices[i].position;
+        let f = centers
+            .iter()
+            .map(|c| falloff(length(sub(pos, *c)), radius))
+            .fold(0.0f32, f32::max)
+            * strength
+            * (1.0 - mesh.mask_at(i));
+        if f > 0.0 {
+            let old = mesh.colors[i];
+            mesh.colors[i] = [
+                old[0] + (color[0] - old[0]) * f,
+                old[1] + (color[1] - old[1]) * f,
+                old[2] + (color[2] - old[2]) * f,
+            ];
+        }
+    }
+}
+
 fn rot_x(p: Vec3, angle: f32) -> Vec3 {
     let (s, c) = angle.sin_cos();
     [p[0], c * p[1] - s * p[2], s * p[1] + c * p[2]]
@@ -1145,9 +1394,18 @@ pub fn export_obj(scene: &Scene) -> String {
             (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
             (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
         ));
-        for v in &obj.mesh.vertices {
+        for (i, v) in obj.mesh.vertices.iter().enumerate() {
             let p = transform_point(obj, v.position);
-            out.push_str(&format!("v {:.6} {:.6} {:.6}\n", p[0], p[1], p[2]));
+            if obj.mesh.has_colors() {
+                // Vertex color gaya Blender/MeshLab: v x y z r g b.
+                let c = obj.mesh.color_at(i, obj.color);
+                out.push_str(&format!(
+                    "v {:.6} {:.6} {:.6} {:.6} {:.6} {:.6}\n",
+                    p[0], p[1], p[2], c[0], c[1], c[2]
+                ));
+            } else {
+                out.push_str(&format!("v {:.6} {:.6} {:.6}\n", p[0], p[1], p[2]));
+            }
         }
         for v in &obj.mesh.vertices {
             // Normal: bagi scale (normal matrix), rotasi, normalisasi.
@@ -1286,38 +1544,51 @@ pub fn export_gltf(scene: &Scene) -> String {
             min = [0.0; 3];
             max = [0.0; 3];
         }
-        // Tulis tiga blok data; offset selalu kelipatan 4 (f32/u32).
-        let mut views = [(0usize, 0usize); 3]; // (offset, byteLength)
-        for (slot, data) in [&positions, &normals].into_iter().enumerate() {
-            views[slot].0 = buffer.len();
+        // Blok data per objek: posisi, normal, [warna COLOR_0], indeks.
+        // Offset selalu kelipatan 4 (f32/u32).
+        let colors: Vec<Vec3> = if obj.mesh.has_colors() {
+            (0..obj.mesh.vertices.len())
+                .map(|j| obj.mesh.color_at(j, obj.color))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut blocks: Vec<&[Vec3]> = vec![&positions, &normals];
+        if !colors.is_empty() {
+            blocks.push(&colors);
+        }
+        let mut views: Vec<(usize, usize)> = Vec::new(); // (offset, byteLength)
+        for data in blocks {
+            let offset = buffer.len();
             for v in data {
                 for c in v {
                     buffer.extend_from_slice(&c.to_le_bytes());
                 }
             }
-            views[slot].1 = buffer.len() - views[slot].0;
+            views.push((offset, buffer.len() - offset));
         }
-        views[2].0 = buffer.len();
+        let index_offset = buffer.len();
         for idx in &obj.mesh.indices {
             buffer.extend_from_slice(&idx.to_le_bytes());
         }
-        views[2].1 = buffer.len() - views[2].0;
+        views.push((index_offset, buffer.len() - index_offset));
+        let index_slot = views.len() - 1;
 
         for (j, (offset, len)) in views.iter().enumerate() {
-            let target = if j == 2 { 34963 } else { 34962 }; // ELEMENT_ARRAY_BUFFER / ARRAY_BUFFER
+            let target = if j == index_slot { 34963 } else { 34962 };
             buffer_views.push_str(&format!(
                 "{}{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{},\"target\":{}}}",
-                if i == 0 && j == 0 { "" } else { "," },
+                if buffer_views.is_empty() { "" } else { "," },
                 offset,
                 len,
                 target
             ));
         }
-        let base = i * 3;
+        // Indeks accessor global: hitung dari jumlah accessor sejauh ini.
+        let base = accessors.matches("\"componentType\"").count();
         accessors.push_str(&format!(
             "{sep}{{\"bufferView\":{},\"componentType\":5126,\"count\":{},\"type\":\"VEC3\",\"min\":[{:?},{:?},{:?}],\"max\":[{:?},{:?},{:?}]}},\
-             {{\"bufferView\":{},\"componentType\":5126,\"count\":{},\"type\":\"VEC3\"}},\
-             {{\"bufferView\":{},\"componentType\":5125,\"count\":{},\"type\":\"SCALAR\"}}",
+             {{\"bufferView\":{},\"componentType\":5126,\"count\":{},\"type\":\"VEC3\"}}",
             base,
             positions.len(),
             min[0],
@@ -1328,17 +1599,32 @@ pub fn export_gltf(scene: &Scene) -> String {
             max[2],
             base + 1,
             normals.len(),
-            base + 2,
+        ));
+        let color_attr = if colors.is_empty() {
+            String::new()
+        } else {
+            accessors.push_str(&format!(
+                ",{{\"bufferView\":{},\"componentType\":5126,\"count\":{},\"type\":\"VEC3\"}}",
+                base + 2,
+                colors.len(),
+            ));
+            format!(",\"COLOR_0\":{}", base + 2)
+        };
+        accessors.push_str(&format!(
+            ",{{\"bufferView\":{},\"componentType\":5125,\"count\":{},\"type\":\"SCALAR\"}}",
+            base + index_slot,
             obj.mesh.indices.len(),
         ));
         let name = json_escape(&obj.name);
         meshes.push_str(&format!(
-            "{sep}{{\"name\":\"{name}\",\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{}}},\"indices\":{},\"material\":{i},\"mode\":4}}]}}",
+            "{sep}{{\"name\":\"{name}\",\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{}{color_attr}}},\"indices\":{},\"material\":{i},\"mode\":4}}]}}",
             base,
             base + 1,
-            base + 2,
+            base + index_slot,
         ));
-        let c = obj.color;
+        // Dengan COLOR_0, baseColorFactor putih supaya warna cat tidak
+        // dikalikan warna material lagi (glTF mengalikan keduanya).
+        let c = if colors.is_empty() { obj.color } else { [1.0; 3] };
         materials.push_str(&format!(
             "{sep}{{\"name\":\"{name}\",\"pbrMetallicRoughness\":{{\"baseColorFactor\":[{:?},{:?},{:?},1.0],\"metallicFactor\":0.0,\"roughnessFactor\":0.8}},\"doubleSided\":true}}",
             c[0].clamp(0.0, 1.0),
@@ -1383,6 +1669,18 @@ pub fn save_project(scene: &Scene) -> String {
                 out.push_str("m");
                 for &i in chunk {
                     out.push_str(&format!(" {:?}", obj.mesh.mask_at(i)));
+                }
+                out.push('\n');
+            }
+        }
+        // Warna cat opsional: hanya ditulis bila mesh dicat, file lama
+        // tanpa baris ini tetap terbaca (tanpa vertex paint).
+        if obj.mesh.has_colors() {
+            out.push_str(&format!("colors {}\n", obj.mesh.vertices.len()));
+            for chunk in obj.mesh.colors.chunks(4) {
+                out.push_str("c");
+                for c in chunk {
+                    out.push_str(&format!(" {:?} {:?} {:?}", c[0], c[1], c[2]));
                 }
                 out.push('\n');
             }
@@ -1514,7 +1812,46 @@ pub fn load_project(text: &str) -> Result<Scene, String> {
             (Vec::new(), vertices_line)
         };
 
+        // Baris colors opsional sesudah mask, sebelum vertices.
+        let (colors, vertices_line) = if vertices_line.starts_with("colors") {
+            let color_count = parse_usize(vertices_line, "colors")?;
+            if color_count > MAX_VERTICES_PER_OBJECT {
+                return Err(format!("colors melebihi batas {MAX_VERTICES_PER_OBJECT}"));
+            }
+            let mut colors: Vec<Vec3> = Vec::with_capacity(color_count);
+            while colors.len() < color_count {
+                let line = next_line(&mut lines, "colors")?;
+                let rest = line
+                    .strip_prefix("c")
+                    .ok_or_else(|| format!("baris colors rusak: {line:?}"))?;
+                let nums: Vec<f32> = rest
+                    .split_whitespace()
+                    .map(|t| t.parse::<f32>())
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| format!("baris colors rusak: {line:?}"))?;
+                if nums.is_empty() || nums.len() % 3 != 0 || nums.iter().any(|n| !n.is_finite()) {
+                    return Err(format!("baris colors rusak: {line:?}"));
+                }
+                for rgb in nums.chunks_exact(3) {
+                    if colors.len() >= color_count {
+                        return Err("colors tidak konsisten dengan vertices".into());
+                    }
+                    colors.push([
+                        rgb[0].clamp(0.0, 1.0),
+                        rgb[1].clamp(0.0, 1.0),
+                        rgb[2].clamp(0.0, 1.0),
+                    ]);
+                }
+            }
+            (colors, next_line(&mut lines, "vertices")?)
+        } else {
+            (Vec::new(), vertices_line)
+        };
+
         let vertex_count = parse_usize(vertices_line, "vertices")?;
+        if !colors.is_empty() && colors.len() != vertex_count {
+            return Err("colors tidak konsisten dengan vertices".into());
+        }
         if !mask.is_empty() && mask.len() != vertex_count {
             return Err("mask tidak konsisten dengan vertices".into());
         }
@@ -1576,6 +1913,7 @@ pub fn load_project(text: &str) -> Result<Scene, String> {
                 vertices,
                 indices,
                 mask,
+                colors,
             },
             position,
             rotation,
@@ -1600,6 +1938,7 @@ pub fn load_project(text: &str) -> Result<Scene, String> {
 /// Batas & validasi NaN/inf sama seperti load_project.
 pub fn import_obj(text: &str) -> Result<Object, String> {
     let mut positions: Vec<Vec3> = Vec::new();
+    let mut vertex_colors: Vec<Option<Vec3>> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     let mut name: Option<String> = None;
     let mut color: Option<Vec3> = None;
@@ -1612,14 +1951,26 @@ pub fn import_obj(text: &str) -> Result<Object, String> {
                     return Err(format!("vertex melebihi batas {MAX_VERTICES_PER_OBJECT}"));
                 }
                 let nums: Vec<f32> = parts
-                    .take(3)
+                    .take(6)
                     .map(|t| t.parse::<f32>())
                     .collect::<Result<_, _>>()
                     .map_err(|_| format!("baris v rusak: {line:?}"))?;
-                if nums.len() != 3 || nums.iter().any(|n| !n.is_finite()) {
+                if (nums.len() != 3 && nums.len() != 6)
+                    || nums.iter().any(|n| !n.is_finite())
+                {
                     return Err(format!("baris v rusak: {line:?}"));
                 }
                 positions.push([nums[0], nums[1], nums[2]]);
+                // Vertex color opsional: v x y z r g b (ekspor kita sendiri).
+                vertex_colors.push(if nums.len() == 6 {
+                    Some([
+                        nums[3].clamp(0.0, 1.0),
+                        nums[4].clamp(0.0, 1.0),
+                        nums[5].clamp(0.0, 1.0),
+                    ])
+                } else {
+                    None
+                });
             }
             Some("f") => {
                 let mut face: Vec<u32> = Vec::new();
@@ -1679,6 +2030,14 @@ pub fn import_obj(text: &str) -> Result<Object, String> {
     if positions.is_empty() || indices.is_empty() {
         return Err("OBJ tanpa vertex/face yang bisa diimpor".into());
     }
+    let colors: Vec<Vec3> = if vertex_colors.iter().any(|c| c.is_some()) {
+        vertex_colors
+            .into_iter()
+            .map(|c| c.unwrap_or([1.0; 3]))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut mesh = Mesh {
         vertices: positions
             .into_iter()
@@ -1689,6 +2048,7 @@ pub fn import_obj(text: &str) -> Result<Object, String> {
             .collect(),
         indices,
         mask: Vec::new(),
+        colors,
     };
     mesh.recompute_normals();
     let mut obj = Object::new(name.unwrap_or_else(|| "Impor".into()), mesh);
@@ -2698,5 +3058,166 @@ f -4//1 -2//1 -1//1
         assert!(obj.mesh.masked_count() > 0);
         // Satu objek: join menolak.
         assert!(!scene.join_all());
+    }
+    #[test]
+    fn paint_color_blends_falloff_mask_and_symmetry() {
+        let mut m = uv_sphere(1.0, 48, 32);
+        let base = [0.5, 0.5, 0.5];
+        paint_color(&mut m, [0.0, 0.0, 1.0], 0.5, 1.0, [1.0, 0.0, 0.0], base);
+        assert!(m.has_colors());
+        let top = nearest_vertex(&m, [0.0, 0.0, 1.0]);
+        let bottom = nearest_vertex(&m, [0.0, 0.0, -1.0]);
+        // Pusat stroke jadi warna cat, sisi jauh tetap warna dasar.
+        assert!(m.colors[top][0] > 0.9 && m.colors[top][1] < 0.1, "{:?}", m.colors[top]);
+        assert_eq!(m.colors[bottom], base);
+        // Mask penuh melindungi dari cat.
+        let mut m2 = uv_sphere(1.0, 48, 32);
+        paint_mask(&mut m2, [0.0, 0.0, 1.0], 0.5, 1.0);
+        paint_color(&mut m2, [0.0, 0.0, 1.0], 0.5, 1.0, [1.0, 0.0, 0.0], base);
+        assert_eq!(m2.colors[top], base);
+        // Symmetry X: kanan dan kiri sama persis.
+        let mut m3 = uv_sphere(1.0, 48, 32);
+        paint_color_mirrored_x(&mut m3, [1.0, 0.0, 0.0], 0.5, 1.0, [0.0, 0.0, 1.0], base);
+        let right = nearest_vertex(&m3, [1.0, 0.0, 0.0]);
+        let left = nearest_vertex(&m3, [-1.0, 0.0, 0.0]);
+        assert!(m3.colors[right][2] > 0.9);
+        assert_eq!(m3.colors[right], m3.colors[left]);
+    }
+
+    #[test]
+    fn paint_colors_roundtrip_project_and_old_file() {
+        let mut scene = Scene::new();
+        let base = scene.objects[0].color;
+        paint_color(
+            &mut scene.objects[0].mesh,
+            [0.0, 1.0, 0.0],
+            0.6,
+            0.8,
+            [0.1, 0.9, 0.2],
+            base,
+        );
+        paint_mask(&mut scene.objects[0].mesh, [0.0, -1.0, 0.0], 0.4, 1.0);
+        let saved = save_project(&scene);
+        assert!(saved.contains("\ncolors "));
+        let loaded = load_project(&saved).expect("roundtrip warna cat");
+        assert_eq!(loaded.objects, scene.objects);
+        // File lama tanpa colors tetap terbaca tanpa vertex paint.
+        let mut plain = Scene::new();
+        let text = save_project(&plain);
+        assert!(!text.contains("\ncolors "));
+        assert!(load_project(&text).unwrap().objects[0].mesh.colors.is_empty());
+        plain.objects[0].mesh.clear_mask();
+        // Warna NaN ditolak.
+        let bad = saved.replacen("\nc ", "\nc NaN ", 1);
+        assert!(load_project(&bad).is_err());
+    }
+
+    #[test]
+    fn paint_colors_export_obj_gltf_and_import() {
+        let mut scene = Scene::new();
+        scene.objects[0].mesh = cube(2.0);
+        paint_color(
+            &mut scene.objects[0].mesh,
+            [1.0, 1.0, 1.0],
+            3.0,
+            1.0,
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        );
+        let obj = export_obj(&scene);
+        // Baris v membawa r g b.
+        let v_line = obj.lines().find(|l| l.starts_with("v ")).unwrap();
+        assert_eq!(v_line.split_whitespace().count(), 7, "{v_line}");
+        // Impor balik membaca vertex color-nya.
+        let imported = import_obj(&obj).expect("impor OBJ berwarna");
+        assert!(imported.mesh.has_colors());
+        assert_eq!(imported.mesh.colors.len(), imported.mesh.vertices.len());
+        // glTF membawa COLOR_0 dan baseColorFactor putih.
+        let gltf = export_gltf(&scene);
+        assert!(gltf.contains("\"COLOR_0\":2"), "{:.300}", gltf);
+        assert!(gltf.contains("\"baseColorFactor\":[1.0,1.0,1.0,1.0]"));
+        assert_eq!(gltf.matches("\"componentType\"").count(), 4);
+        assert_eq!(gltf.matches('{').count(), gltf.matches('}').count());
+    }
+
+    #[test]
+    fn character_template_parts_names_positions() {
+        let mut scene = Scene::new();
+        let before = scene.objects.len();
+        assert_eq!(scene.add_character(), 6);
+        assert_eq!(scene.objects.len(), before + 6);
+        let names: Vec<&str> = scene.objects[before..]
+            .iter()
+            .map(|o| o.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["Kepala", "Badan", "Lengan Kiri", "Lengan Kanan", "Kaki Kiri", "Kaki Kanan"]
+        );
+        // Kepala aktif dan paling atas; kaki di bawah badan.
+        assert_eq!(scene.objects[scene.active].name, "Kepala");
+        let y = |name: &str| {
+            scene
+                .objects
+                .iter()
+                .find(|o| o.name == name)
+                .unwrap()
+                .position[1]
+        };
+        assert!(y("Kepala") > y("Badan") && y("Badan") > y("Kaki Kiri"));
+        // Simetris kiri-kanan.
+        let x = |name: &str| {
+            scene
+                .objects
+                .iter()
+                .find(|o| o.name == name)
+                .unwrap()
+                .position[0]
+        };
+        assert_approx(x("Lengan Kiri"), -x("Lengan Kanan"));
+        assert_approx(x("Kaki Kiri"), -x("Kaki Kanan"));
+        // Template kedua: nama tetap unik.
+        scene.add_character();
+        assert!(scene.objects.iter().any(|o| o.name == "Kepala2"));
+    }
+
+    #[test]
+    fn decimate_reduces_vertices_keeps_colors_and_shape() {
+        let mut scene = Scene::new();
+        scene.subdivide_active().unwrap();
+        let before = scene.objects[0].mesh.vertices.len();
+        paint_color(
+            &mut scene.objects[0].mesh,
+            [0.0, 1.0, 0.0],
+            0.8,
+            1.0,
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        );
+        let total = scene.decimate_active().expect("decimate sphere padat");
+        let mesh = &scene.objects[0].mesh;
+        assert_eq!(total, mesh.vertices.len());
+        assert!(total < before / 2, "{total} vs {before}");
+        assert!(mesh.triangle_count() > 100);
+        assert!(mesh.indices.iter().all(|&i| (i as usize) < total));
+        // Warna cat ikut terbawa, bentuk tetap di sekitar bola r=1.
+        assert!(mesh.has_colors());
+        for v in &mesh.vertices {
+            let r = length(v.position);
+            assert!(r > 0.8 && r < 1.05, "r={r}");
+            assert_approx(length(v.normal), 1.0);
+        }
+        // Mesh kecil ditolak tanpa berubah.
+        let mut small = Scene::new();
+        small.objects[0].mesh = cube(1.0);
+        let snapshot = small.objects[0].mesh.clone();
+        // Cube 24 vertex: sel grid menggabungkan sudut, boleh berhasil
+        // atau ditolak, tapi tidak boleh merusak indeks.
+        if small.decimate_active().is_err() {
+            assert_eq!(small.objects[0].mesh, snapshot);
+        } else {
+            let m = &small.objects[0].mesh;
+            assert!(m.indices.iter().all(|&i| (i as usize) < m.vertices.len()));
+        }
     }
 }
