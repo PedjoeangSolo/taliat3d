@@ -7,10 +7,14 @@ Aplikasi Android modeling + sculpting 3D di HP, full Rust — singkatan dari
 kelas Helio G99. Hasil kerja bisa diekspor (OBJ/STL/glTF) dan dilanjutkan di
 Blender desktop.
 
-Status: **v1.0 — tonggak aplikasi siap pakai: modeling + sculpt +
+Status: **v1.1 — perbaikan UI dari screenshot HP: panel atas ringkas
+(mode satu baris gulir, menu File terlipat), panel bawah bisa
+dilipat (Sembunyi/Tampil) dan maks 45% layar dengan scroll internal,
+viewport selalu minimal 40% layar, gizmo/tulang hanya digambar di
+area viewport**. Di atas tonggak v1.0: modeling + sculpt +
 vertex paint + rigging + animasi keyframe + render ringan +
 compositing (mode Render: preset Studio/Outdoor/Malam, cahaya
-3 titik, bayangan lantai, grading, ekspor PNG)**.
+3 titik, bayangan lantai, grading, ekspor PNG).
 MCP server
 ditunda atas keputusan pemilik sampai aplikasi 100% siap pakai. v0.1 dan v0.2
 sudah dites normal di Tecno Pova 7 4G
@@ -27,6 +31,14 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
    install dari sumber ini.
 
 ## Cara pakai dasar
+
+- **Panel**: mode (Objek/Sculpt/Paint/Pose-Animasi/Render) di baris
+  atas yang bisa digeser menyamping; **File** membuka lipatan
+  Ekspor/Impor/Slot/Simpan/Buka. Panel bawah maks 45% tinggi layar
+  dan isinya digulir; tombol **Sembunyi/Tampil** di header panel
+  bawah melipatnya jadi satu baris supaya viewport lega. Viewport
+  selalu kebagian minimal 40% layar, dan panah gizmo/garis tulang
+  hanya tampil di area viewport (tidak menimpa panel).
 
 - **Bikin karakter**: tap **+ Karakter** untuk susunan awal Kepala,
   Badan, Lengan Kiri/Kanan, Kaki Kiri/Kanan (Kepala aktif, Symmetry X
@@ -128,7 +140,7 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
   jatuh ke `Android/data/com.pedjoeangsolo.taliat3d/files/Taliat3D`.
   Path persisnya selalu ditampilkan di panel atas setelah berhasil/gagal.
 
-## Batasan v1.0
+## Batasan v1.1
 
 - Primitive sphere/cube/cylinder/cone/plane/torus; remesh masih
   sederhana (subdivisi + penghalusan, bukan voxel/adaptif), sculpt
@@ -155,6 +167,9 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
 - Symmetry sculpt baru sumbu X; mirror per objek aktif saja.
 - Impor OBJ dasar: hanya vertex+face, satu objek gabungan per file.
 - Nama file ekspor tetap; proyek 3 slot tetap (menimpa slot yang sama).
+- Panel egui masih sementara (spike kulit Kotlin terpisah); di
+  landscape pendek panel atas/bawah digulir dan viewport tetap
+  minimal 40%, tapi kontrol yang jauh perlu digulir dulu.
 - Satu APK arm64 saja (HP 64-bit); emulator x86_64 hanya untuk smoke test CI.
 
 ## Referensi fitur
@@ -189,7 +204,7 @@ dan brush. Clean-room: tidak ada kode, aset, atau ikon mereka yang disalin.
 - `crates/ffi` (`taliat3d-ffi`) + `android-kotlin/` — **spike kulit
   Kotlin** (inti Rust + kulit Kotlin tipis, egui sementara): API kasar
   ber-batch bebas egui + JNI `NativeBridge` + panel native sederhana
-  dengan viewport placeholder. Terpisah dari aplikasi v1.0 yang jalan
+  dengan viewport placeholder. Terpisah dari aplikasi v1.1 yang jalan
   (applicationId `...taliat3d.spike`); rencana dan checklist paritas
   di `docs/arsitektur-kotlin.md`.
 - `assets/logo.png` — logo proyek (kubus tanah liat oranye).
@@ -210,7 +225,7 @@ menjalankan smoke test emulator (install, launch, tap/swipe, screenshot,
 logcat) sebagai job terpisah `continue-on-error` — GPU runner bisa tidak
 mendukung wgpu, jadi kegagalan emulator bukan bukti aplikasi rusak di HP.
 
-## Roadmap (di luar v1.0)
+## Roadmap (di luar v1.1)
 
 - Gizmo transform sentuh penuh (ring bisa diseret, kubus skala)
 - Voxel remesh / subdivisi adaptif
