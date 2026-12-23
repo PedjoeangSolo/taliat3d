@@ -7,8 +7,9 @@ Aplikasi Android modeling + sculpting 3D di HP, full Rust — singkatan dari
 kelas Helio G99. Hasil kerja bisa diekspor (OBJ/STL/glTF) dan dilanjutkan di
 Blender desktop.
 
-Status: **v0.8 — rigging sederhana: skeleton karakter, skinning
-otomatis, mode Pose (di atas Vertex Paint + template Karakter v0.7)**.
+Status: **v0.9 — animasi keyframe di atas rig: timeline, rekam/hapus
+keyframe, play 24 fps + loop, preset Jalan di tempat (di atas
+rigging + mode Pose v0.8)**.
 MCP server
 ditunda atas keputusan pemilik sampai aplikasi 100% siap pakai. v0.1 dan v0.2
 sudah dites normal di Tecno Pova 7 4G
@@ -37,7 +38,7 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
   sculpt bisa masuk mode **Pose**. **Gabung** bila ingin
   menyatukannya jadi satu mesh sebelum ekspor (rig dibuang saat
   gabung; buat **Rig Otomatis** lagi untuk mesh gabungan).
-- **Mode Pose**: tap nama tulang untuk menjadikannya aktif
+- **Mode Pose/Animasi**: tap nama tulang untuk menjadikannya aktif
   (tulang tampil sebagai garis kuning di viewport, yang aktif putih
   + berlabel), putar slider rotasi X/Y/Z untuk mem-pose; anak
   tulang ikut induknya. **Reset Pose** mengembalikan mesh persis
@@ -117,7 +118,7 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
   jatuh ke `Android/data/com.pedjoeangsolo.taliat3d/files/Taliat3D`.
   Path persisnya selalu ditampilkan di panel atas setelah berhasil/gagal.
 
-## Batasan v0.8
+## Batasan v0.9
 
 - Primitive sphere/cube/cylinder/cone/plane/torus; remesh masih
   sederhana (subdivisi + penghalusan, bukan voxel/adaptif), sculpt
@@ -127,10 +128,13 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
   menghadap kamera sulit diseret, orbit sedikit dulu.
 - Rigging sederhana: satu skeleton per scene, bobot otomatis dua
   tulang terdekat (belum weight paint manual), rotasi pose saja
-  (belum geser tulang, IK, atau animasi/keyframe). Ekspor
-  OBJ/STL/glTF menulis mesh ter-pose, belum menyertakan skeleton.
+  (belum geser tulang atau IK). Animasi keyframe rotasi per tulang
+  dengan interpolasi linear (belum kurva easing, geser posisi
+  tulang/root motion, atau banyak klip). Ekspor OBJ/STL/glTF
+  menulis mesh ter-pose saat itu, belum menyertakan skeleton
+  maupun animasi (ekspor glTF ber-skin/animasi masuk roadmap).
 - Vertex paint per-vertex (ketajaman warna mengikuti kepadatan mesh);
-  belum tekstur/UV, edit mode, animasi, render realistis.
+  belum tekstur/UV, edit mode, render realistis.
   Detail- adalah penggabungan vertex grid kasar, bukan multires
   sejati: naik-turun Detail tidak mengembalikan bentuk persis.
   Tampilan material adalah preset shading, bukan shader node.
@@ -152,11 +156,12 @@ dan brush. Clean-room: tidak ada kode, aset, atau ikon mereka yang disalin.
   cylinder, cone, plane, torus), subdivisi, scene/objek + warna,
   duplikat, mirror, gabung objek, remesh sederhana, template
   karakter, rigging (skeleton + skinning CPU bobot otomatis +
-  pose/reset), decimation grid, raycast,
+  pose/reset), animasi keyframe (interpolasi linear, loop, preset
+  jalan), decimation grid, raycast,
   brush sculpt (Draw/Smooth/Grab/Inflate/Flatten/Crease/Pinch/Clay/
   Snake Hook) + Symmetry X + Mask + Vertex Paint per-vertex, undo,
   ekspor OBJ (termasuk vertex color)/STL/glTF (COLOR_0), impor OBJ,
-  simpan/buka proyek (file lama tanpa warna/mask/cat/rig tetap terbaca).
+  simpan/buka proyek (file lama tanpa warna/mask/cat/rig/animasi tetap terbaca).
   Murni Rust, tanpa dependensi grafis/Android.
 - `crates/app` (`taliat3d-app`) — aplikasi wgpu + winit + egui;
   `android_main` via android-activity (GameActivity), desktop untuk dev.
@@ -167,7 +172,7 @@ dan brush. Clean-room: tidak ada kode, aset, atau ikon mereka yang disalin.
 - `crates/ffi` (`taliat3d-ffi`) + `android-kotlin/` — **spike kulit
   Kotlin** (inti Rust + kulit Kotlin tipis, egui sementara): API kasar
   ber-batch bebas egui + JNI `NativeBridge` + panel native sederhana
-  dengan viewport placeholder. Terpisah dari aplikasi v0.8 yang jalan
+  dengan viewport placeholder. Terpisah dari aplikasi v0.9 yang jalan
   (applicationId `...taliat3d.spike`); rencana dan checklist paritas
   di `docs/arsitektur-kotlin.md`.
 - `assets/logo.png` — logo proyek (kubus tanah liat oranye).
@@ -188,7 +193,7 @@ menjalankan smoke test emulator (install, launch, tap/swipe, screenshot,
 logcat) sebagai job terpisah `continue-on-error` — GPU runner bisa tidak
 mendukung wgpu, jadi kegagalan emulator bukan bukti aplikasi rusak di HP.
 
-## Roadmap (di luar v0.8)
+## Roadmap (di luar v0.9)
 
 - Gizmo transform sentuh penuh (ring bisa diseret, kubus skala)
 - Voxel remesh / subdivisi adaptif
@@ -197,7 +202,7 @@ mendukung wgpu, jadi kegagalan emulator bukan bukti aplikasi rusak di HP.
   siap pakai, atas keputusan pemilik)
 - Material lebih kaya, tekstur/UV
 - Edit mode vertex/edge/face
-- Animasi/keyframe di atas rig, weight paint manual, IK
+- Ekspor glTF ber-skin + animasi, kurva easing, weight paint manual, IK
 - Render real-time + compositing ringan
 
 ## Lisensi
