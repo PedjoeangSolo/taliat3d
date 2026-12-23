@@ -1,0 +1,44 @@
+plugins {
+    id "com.android.application"
+    id "org.jetbrains.kotlin.android"
+}
+
+android {
+    namespace "com.pedjoeangsolo.taliat3d.spike"
+    compileSdk 35
+
+    defaultConfig {
+        // applicationId beda supaya spike bisa terpasang berdampingan
+        // dengan Taliat3D v0.7, tidak menimpa aplikasi yang jalan.
+        applicationId "com.pedjoeangsolo.taliat3d.spike"
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName "0.1-spike"
+        ndk {
+            abiFilters((project.findProperty("abi") ?: "arm64-v8a").toString())
+        }
+    }
+
+    buildTypes {
+        debug {
+            // .so Rust dibangun release oleh cargo-ndk (lihat README spike).
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+    packaging {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
+}
+
+dependencies {
+    // Sengaja tanpa AndroidX: panel spike cukup view bawaan Android.
+}
