@@ -2554,7 +2554,28 @@ match mode {
 /// Dipakai sebagai baris kedua header portrait dan lanjutan baris
 /// tunggal header landscape. Label dipendekkan ("Sisi", bukan
 /// "Samping") supaya baris ini muat utuh di lebar portrait 393dp
-/// tanpa scroll horizontal (v1.4.1).
+/// tanpa scroll horizontal (v1.4.1). Di portrait v1.4.1 Undo masih
+/// terpotong kanan ("U") di 393dp, jadi v1.4.2 portrait memakai
+/// mode kompak: tanpa separator, padding/spacing rapat.
+/// Perkiraan lebar baris alat header (dp) untuk test layout:
+/// lebar teks ~7,5dp/karakter pada font tombol 13, padding tombol,
+/// spacing antar tombol, dan separator (landscape saja).
+#[cfg(test)]
+fn header_tools_estimated_width(compact: bool) -> f32 {
+    const LABELS: [&str; 8] = [
+        "Geser", "Putar", "Skala", "Depan", "Sisi", "Atas", "Persp", "Undo",
+    ];
+    let text: f32 = LABELS.iter().map(|l| l.len() as f32 * 7.5).sum();
+    let (padding, spacing, separators) = if compact {
+        (3.0, 1.0, 0.0)
+    } else {
+        (5.0, 2.0, 2.0 * 8.0)
+    };
+    text + LABELS.len() as f32 * 2.0 * padding
+        + (LABELS.len() - 1) as f32 * spacing
+        + separators
+}
+
 #[allow(clippy::too_many_arguments)]
 fn header_tools(
     ui: &mut egui::Ui,
@@ -2567,11 +2588,18 @@ fn header_tools(
     target: &mut Vec3,
     status: &mut String,
     changed: &mut bool,
+    compact: bool,
 ) {
+    if compact {
+        ui.spacing_mut().button_padding = egui::vec2(3.0, 4.0);
+        ui.spacing_mut().item_spacing = egui::vec2(1.0, 2.0);
+    }
     ui.selectable_value(gizmo_mode, GizmoMode::Move, "Geser");
     ui.selectable_value(gizmo_mode, GizmoMode::Rotate, "Putar");
     ui.selectable_value(gizmo_mode, GizmoMode::Scale, "Skala");
-    ui.separator();
+    if !compact {
+        ui.separator();
+    }
     for (preset, label) in [
         (ViewPreset::Front, "Depan"),
         (ViewPreset::Side, "Sisi"),
@@ -2587,7 +2615,9 @@ fn header_tools(
             *status = format!("Pandangan {label}.");
         }
     }
-    ui.separator();
+    if !compact {
+        ui.separator();
+    }
     if ui.button("Undo").clicked() {
         if history.undo(scene) {
             *changed = true;
@@ -2709,6 +2739,7 @@ fn ui(
                         target,
                         status,
                         &mut changed,
+                        false,
                     );
                 } else {
                     ui.separator();
@@ -2734,6 +2765,7 @@ fn ui(
                         target,
                         status,
                         &mut changed,
+                        true,
                     );
                 });
                 ui.add(
@@ -4283,6 +4315,14 @@ mod tests {
         assert!(narrow.viewport_min_width > 0.0);
         // Persegi dianggap portrait (aman untuk panel bawah).
         assert_eq!(orientation_of(500.0, 500.0), Orientation::Portrait);
+        // v1.4.2: baris alat header portrait kompak (termasuk Undo
+        // utuh) muat di lebar 393dp dikurangi margin panel 2x8dp;
+        // versi non-kompak memang tidak muat (Undo terpotong "U"
+        // di screenshot emulator v1.4.1).
+        assert!(header_tools_estimated_width(true) <= 393.0 - 16.0);
+        assert!(header_tools_estimated_width(false) > 393.0 - 16.0);
+        // Landscape lebar: versi non-kompak muat dengan lega.
+        assert!(header_tools_estimated_width(false) < 873.0 * 0.6);
     }
 
     #[test]
