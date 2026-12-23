@@ -7,8 +7,8 @@ Aplikasi Android modeling + sculpting 3D di HP, full Rust — singkatan dari
 kelas Helio G99. Hasil kerja bisa diekspor (OBJ/STL/glTF) dan dilanjutkan di
 Blender desktop.
 
-Status: **v0.7 — fokus karakter detail: Vertex Paint, template
-Karakter, Detail+/Detail-, tampilan material Tanah Liat/Kulit/Logam**.
+Status: **v0.8 — rigging sederhana: skeleton karakter, skinning
+otomatis, mode Pose (di atas Vertex Paint + template Karakter v0.7)**.
 MCP server
 ditunda atas keputusan pemilik sampai aplikasi 100% siap pakai. v0.1 dan v0.2
 sudah dites normal di Tecno Pova 7 4G
@@ -31,8 +31,23 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
   langsung menyala). Sculpt tiap bagian, **Detail+** untuk menambah
   kepadatan mesh sebelum detail wajah/rambut/baju, **Detail-** untuk
   menguranginya lagi, lalu mode **Paint** untuk mewarnai kulit, mata,
-  rambut, dan pakaian langsung di permukaan. **Gabung** bila ingin
-  menyatukannya jadi satu mesh sebelum ekspor.
+  rambut, dan pakaian langsung di permukaan. Template karakter
+  langsung dapat **rig** (Pinggul, Dada, Kepala, lengan atas/bawah,
+  paha/betis kiri-kanan) dengan skinning otomatis, jadi sesudah
+  sculpt bisa masuk mode **Pose**. **Gabung** bila ingin
+  menyatukannya jadi satu mesh sebelum ekspor (rig dibuang saat
+  gabung; buat **Rig Otomatis** lagi untuk mesh gabungan).
+- **Mode Pose**: tap nama tulang untuk menjadikannya aktif
+  (tulang tampil sebagai garis kuning di viewport, yang aktif putih
+  + berlabel), putar slider rotasi X/Y/Z untuk mem-pose; anak
+  tulang ikut induknya. **Reset Pose** mengembalikan mesh persis
+  ke bentuk bind. Objek tanpa rig: tombol **Rig Otomatis** membuat
+  skeleton proporsional bounding box objek aktif + skinning bobot
+  dua tulang terdekat. Rig + pose tersimpan di file proyek (blok
+  opsional; file lama tanpa rig tetap terbaca, file ber-rig tidak
+  bisa dibuka versi sebelum v0.8). Sculpt/transform objek sebaiknya
+  sesudah Reset Pose; Detail+/Detail-/Remesh otomatis me-reset pose
+  dan mengikat ulang. Satu jari di mode Pose = orbit.
 - **Mode Paint**: usap permukaan untuk mewarnai vertex dengan warna
   aktif dari baris **Warna** (preset atau picker Bebas); ukuran &
   kekuatan cat dari slider, Symmetry X mencerminkan stroke, area
@@ -102,7 +117,7 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
   jatuh ke `Android/data/com.pedjoeangsolo.taliat3d/files/Taliat3D`.
   Path persisnya selalu ditampilkan di panel atas setelah berhasil/gagal.
 
-## Batasan v0.7
+## Batasan v0.8
 
 - Primitive sphere/cube/cylinder/cone/plane/torus; remesh masih
   sederhana (subdivisi + penghalusan, bukan voxel/adaptif), sculpt
@@ -110,8 +125,12 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
 - Gizmo sentuh: panah sumbu + penanda sumbu aktif + ring putar visual,
   belum kubus skala dan ring belum bisa diseret langsung; sumbu yang
   menghadap kamera sulit diseret, orbit sedikit dulu.
+- Rigging sederhana: satu skeleton per scene, bobot otomatis dua
+  tulang terdekat (belum weight paint manual), rotasi pose saja
+  (belum geser tulang, IK, atau animasi/keyframe). Ekspor
+  OBJ/STL/glTF menulis mesh ter-pose, belum menyertakan skeleton.
 - Vertex paint per-vertex (ketajaman warna mengikuti kepadatan mesh);
-  belum tekstur/UV, edit mode, rigging, animasi, render realistis.
+  belum tekstur/UV, edit mode, animasi, render realistis.
   Detail- adalah penggabungan vertex grid kasar, bukan multires
   sejati: naik-turun Detail tidak mengembalikan bentuk persis.
   Tampilan material adalah preset shading, bukan shader node.
@@ -132,11 +151,12 @@ dan brush. Clean-room: tidak ada kode, aset, atau ikon mereka yang disalin.
 - `crates/core` (`taliat3d-core`) — mesh, primitive (sphere, cube,
   cylinder, cone, plane, torus), subdivisi, scene/objek + warna,
   duplikat, mirror, gabung objek, remesh sederhana, template
-  karakter, decimation grid, raycast,
+  karakter, rigging (skeleton + skinning CPU bobot otomatis +
+  pose/reset), decimation grid, raycast,
   brush sculpt (Draw/Smooth/Grab/Inflate/Flatten/Crease/Pinch/Clay/
   Snake Hook) + Symmetry X + Mask + Vertex Paint per-vertex, undo,
   ekspor OBJ (termasuk vertex color)/STL/glTF (COLOR_0), impor OBJ,
-  simpan/buka proyek (file lama tanpa warna/mask/cat tetap terbaca).
+  simpan/buka proyek (file lama tanpa warna/mask/cat/rig tetap terbaca).
   Murni Rust, tanpa dependensi grafis/Android.
 - `crates/app` (`taliat3d-app`) — aplikasi wgpu + winit + egui;
   `android_main` via android-activity (GameActivity), desktop untuk dev.
@@ -147,7 +167,7 @@ dan brush. Clean-room: tidak ada kode, aset, atau ikon mereka yang disalin.
 - `crates/ffi` (`taliat3d-ffi`) + `android-kotlin/` — **spike kulit
   Kotlin** (inti Rust + kulit Kotlin tipis, egui sementara): API kasar
   ber-batch bebas egui + JNI `NativeBridge` + panel native sederhana
-  dengan viewport placeholder. Terpisah dari aplikasi v0.7 yang jalan
+  dengan viewport placeholder. Terpisah dari aplikasi v0.8 yang jalan
   (applicationId `...taliat3d.spike`); rencana dan checklist paritas
   di `docs/arsitektur-kotlin.md`.
 - `assets/logo.png` — logo proyek (kubus tanah liat oranye).
@@ -168,7 +188,7 @@ menjalankan smoke test emulator (install, launch, tap/swipe, screenshot,
 logcat) sebagai job terpisah `continue-on-error` — GPU runner bisa tidak
 mendukung wgpu, jadi kegagalan emulator bukan bukti aplikasi rusak di HP.
 
-## Roadmap (di luar v0.7)
+## Roadmap (di luar v0.8)
 
 - Gizmo transform sentuh penuh (ring bisa diseret, kubus skala)
 - Voxel remesh / subdivisi adaptif
@@ -177,7 +197,8 @@ mendukung wgpu, jadi kegagalan emulator bukan bukti aplikasi rusak di HP.
   siap pakai, atas keputusan pemilik)
 - Material lebih kaya, tekstur/UV
 - Edit mode vertex/edge/face
-- Rigging, animasi, render real-time + compositing ringan
+- Animasi/keyframe di atas rig, weight paint manual, IK
+- Render real-time + compositing ringan
 
 ## Lisensi
 
