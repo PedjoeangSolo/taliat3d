@@ -878,6 +878,11 @@ struct App {
     gizmo_axis: Option<usize>,
     // Tulang aktif di mode Pose.
     active_bone: usize,
+    // Timeline animasi mode Pose/Animasi: frame saat ini (pecahan
+    // saat playback), status play, dan cap waktu frame terakhir.
+    anim_frame: f32,
+    anim_playing: bool,
+    anim_last: Option<std::time::Instant>,
     status: String,
     dirty: bool,
     // kamera orbit
@@ -921,6 +926,9 @@ impl Default for App {
             gizmo_drag: None,
             gizmo_axis: None,
             active_bone: 0,
+            anim_frame: 0.0,
+            anim_playing: false,
+            anim_last: None,
             status: "Mode Sculpt: usap sphere untuk membentuk. Dua jari = orbit/zoom.".into(),
             dirty: true,
             yaw: 0.6,
@@ -1215,6 +1223,8 @@ fn ui(
     gizmo_rings: &[Option<Vec<(f32, f32)>>; 3],
     gizmo_axis: Option<usize>,
     active_bone: &mut usize,
+    anim_frame: &mut f32,
+    anim_playing: &mut bool,
     bone_segments: &[Option<((f32, f32), (f32, f32))>],
     status: &mut String,
 ) -> bool {
@@ -1234,7 +1244,7 @@ fn ui(
             ui.selectable_value(mode, Mode::Object, "Objek");
             ui.selectable_value(mode, Mode::Sculpt, "Sculpt");
             ui.selectable_value(mode, Mode::Paint, "Paint");
-            ui.selectable_value(mode, Mode::Pose, "Pose");
+            ui.selectable_value(mode, Mode::Pose, "Pose/Animasi");
             ui.separator();
             if ui.button("Undo").clicked() {
                 if history.undo(scene) {
@@ -1296,6 +1306,8 @@ fn ui(
                         Ok(loaded) => {
                             history.push(scene);
                             *scene = loaded;
+                            *anim_playing = false;
+                            *anim_frame = 0.0;
                             changed = true;
                             *status = format!("Slot {} dibuka: {}", slot, path.display());
                         }
@@ -1347,6 +1359,8 @@ fn ui(
                 scene.add_character();
                 // Karakter simetris: Symmetry X langsung menyala.
                 *symmetry_x = true;
+                *anim_playing = false;
+                *anim_frame = 0.0;
                 *mode = Mode::Sculpt;
                 changed = true;
                 *status =
@@ -1745,6 +1759,125 @@ fn ui(
                         }
                         ui.label("satu jari orbit; garis kuning = tulang");
                     });
+                    // Timeline animasi keyframe: slider frame, rekam/
+                    // hapus keyframe pose saat ini, play 24 fps, loop,
+                    // preset Jalan di tempat.
+                    let duration = scene
+                        .animation
+                        .as_ref()
+                        .map(|a| a.duration_frames)
+                        .unwrap_or(60) as f32;
+                    if *anim_frame > duration {
+                        *anim_frame = duration;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Animasi");
+                        let r = ui.add(
+                            egui::Slider::new(anim_frame, 0.0..=duration)
+                                .step_by(1.0)
+                                .text("frame"),
+                        );
+                        if r.changed() {
+                            *anim_playing = false;
+                            if scene.animation.is_some()
+                                && scene.apply_animation(*anim_frame)
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Rekam Keyframe").clicked() {
+                            let before = scene.clone();
+                            if scene.record_keyframe(anim_frame.round() as u32) {
+                                history.push(&before);
+                                changed = true;
+                                *status = format!(
+                                    "Keyframe direkam di frame {}.",
+                                    anim_frame.round() as u32
+                                );
+                            } else {
+                                *status = "Rekam gagal: belum ada rig.".into();
+                            }
+                        }
+                        if ui.button("Hapus Keyframe").clicked() {
+                            let before = scene.clone();
+                            if scene.delete_keyframe(anim_frame.round() as u32) {
+                                history.push(&before);
+                                changed = true;
+                                *status = format!(
+                                    "Keyframe frame {} dihapus.",
+                                    anim_frame.round() as u32
+                                );
+                            } else {
+                                *status = "Tidak ada keyframe di frame ini.".into();
+                            }
+                        }
+                        let play_label = if *anim_playing { "Pause" } else { "Play" };
+                        if ui.button(play_label).clicked() {
+                            if scene.animation.is_some() {
+                                *anim_playing = !*anim_playing;
+                                *status = if *anim_playing {
+                                    "Animasi diputar 24 fps.".into()
+                                } else {
+                                    "Animasi dijeda.".into()
+                                };
+                            } else {
+                                *status =
+                                    "Belum ada animasi: rekam keyframe atau preset Jalan dulu."
+                                        .into();
+                            }
+                        }
+                        let mut looping = scene
+                            .animation
+                            .as_ref()
+                            .map(|a| a.looping)
+                            .unwrap_or(true);
+                        if ui
+                            .add_enabled(
+                                scene.animation.is_some(),
+                                egui::Checkbox::new(&mut looping, "Loop"),
+                            )
+                            .changed()
+                        {
+                            if let Some(animation) = &mut scene.animation {
+                                animation.looping = looping;
+                            }
+                            changed = true;
+                        }
+                        if ui.button("Preset Jalan").clicked() {
+                            let before = scene.clone();
+                            if scene.preset_walk() {
+                                history.push(&before);
+                                *anim_frame = 0.0;
+                                *anim_playing = true;
+                                changed = true;
+                                *status =
+                                    "Preset Jalan di tempat: 48 frame looping, langsung diputar."
+                                        .into();
+                            } else {
+                                *status =
+                                    "Preset Jalan gagal: perlu rig karakter/Rig Otomatis."
+                                        .into();
+                            }
+                        }
+                    });
+                    if let Some(animation) = &scene.animation {
+                        let frames: Vec<String> = animation
+                            .keyframe_frames()
+                            .iter()
+                            .map(|f| f.to_string())
+                            .collect();
+                        ui.label(format!(
+                            "Keyframe: {} (durasi {} frame)",
+                            if frames.is_empty() {
+                                "-".into()
+                            } else {
+                                frames.join(", ")
+                            },
+                            animation.duration_frames
+                        ));
+                    }
                 }
             }
         }
@@ -1878,6 +2011,9 @@ impl App {
             gizmo_mode,
             gizmo_axis,
             active_bone,
+            anim_frame,
+            anim_playing,
+            anim_last,
             status,
             dirty,
             yaw,
@@ -1933,6 +2069,35 @@ impl App {
             } else {
                 Vec::new()
             };
+        // Playback animasi waktu nyata 24 fps: frame maju sesuai
+        // waktu berlalu, pose di-sample + skinning tiap render.
+        if *anim_playing {
+            let now = std::time::Instant::now();
+            let dt = anim_last
+                .map(|t| now.duration_since(t).as_secs_f32())
+                .unwrap_or(0.0)
+                .min(0.25);
+            *anim_last = Some(now);
+            if let Some(animation) = &scene.animation {
+                let duration = animation.duration_frames as f32;
+                *anim_frame += dt * 24.0;
+                if *anim_frame >= duration {
+                    if animation.looping {
+                        *anim_frame %= duration.max(1.0);
+                    } else {
+                        *anim_frame = duration;
+                        *anim_playing = false;
+                    }
+                }
+                if scene.apply_animation(*anim_frame) {
+                    *dirty = true;
+                }
+            } else {
+                *anim_playing = false;
+            }
+        } else {
+            *anim_last = None;
+        }
         let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
         let full_output = gfx.egui_ctx.run(raw_input, |ctx| {
             if ui(
@@ -1953,6 +2118,8 @@ impl App {
                 &gizmo_rings,
                 *gizmo_axis,
                 active_bone,
+                anim_frame,
+                anim_playing,
                 &bone_segments,
                 status,
             ) {
