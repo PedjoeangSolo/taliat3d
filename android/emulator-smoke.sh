@@ -68,7 +68,9 @@ wait_log() {
       echo "$label: OK sesudah ~${waited}s (log '$pat')"
       return 0
     fi
-    if [ -z "$(adb shell pidof "$PKG" | tr -d '\r')" ]; then
+    # pidof bisa kosong sesaat sesudah am start (proses belum fork);
+    # beri masa tenggang 20 detik sebelum menyimpulkan proses mati.
+    if [ "$waited" -ge 20 ] && [ -z "$(adb shell pidof "$PKG" | tr -d '\r')" ]; then
       echo "$label: proses mati sebelum '$pat'"
       return 1
     fi
