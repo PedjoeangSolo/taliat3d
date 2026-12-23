@@ -140,6 +140,42 @@ struct GizmoDrag {
     seg: ((f32, f32), (f32, f32)), // segmen layar saat drag mulai (stabil)
 }
 
+/// Anggaran tinggi panel (points egui). Panel bawah terbuka maks 45%
+/// layar, panel atas mengambil sisa anggaran panel 60%, sehingga area
+/// viewport di antara keduanya selalu minimal 40% tinggi layar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PanelLayout {
+    top_max: f32,
+    bottom_max: f32,
+    bottom_scroll_max: f32,
+    viewport_min: f32,
+}
+
+fn panel_layout(screen_height: f32, bottom_open: bool) -> PanelLayout {
+    let h = screen_height.max(1.0);
+    let bottom_max = if bottom_open {
+        h * 0.45
+    } else {
+        // Header toggle + inset gesture bar saja.
+        56.0_f32.min(h * 0.45)
+    };
+    // Cap 160dp: di layar tinggi panel atas tidak perlu ikut membesar.
+    let top_max = (h * 0.60 - bottom_max).clamp(0.0, 160.0);
+    PanelLayout {
+        top_max,
+        bottom_max,
+        // Header toggle (36) + jarak (4) + inset bawah (16).
+        bottom_scroll_max: (bottom_max - 56.0).max(0.0),
+        viewport_min: h * 0.40,
+    }
+}
+
+/// Titik piksel fisik berada di rect viewport (points egui)?
+fn point_in_viewport(pos_px: (f32, f32), viewport: egui::Rect, pixels_per_point: f32) -> bool {
+    let ppp = pixels_per_point.max(0.01);
+    viewport.contains(egui::pos2(pos_px.0 / ppp, pos_px.1 / ppp))
+}
+
 fn view_projection(yaw: f32, pitch: f32, distance: f32, width: u32, height: u32) -> Mat4 {
     let eye = [
         distance * pitch.cos() * yaw.sin(),
@@ -1184,6 +1220,13 @@ struct App {
     // Tombol Ekspor PNG di UI meminta render offscreen sesudah frame ini.
     export_png: bool,
     slot: usize,
+    // Panel bawah bisa dilipat; menu File di panel atas default tertutup
+    // supaya viewport selalu kebagian ruang (v1.1).
+    panel_bottom_open: bool,
+    file_open: bool,
+    // Rect viewport (points) dari frame terakhir, untuk clip gizmo/tulang
+    // dan menolak picking gizmo di area panel.
+    viewport_rect: Option<egui::Rect>,
     gizmo_mode: GizmoMode,
     gizmo_drag: Option<GizmoDrag>,
     // Sumbu gizmo terakhir disentuh: penanda highlight tetap tampil
@@ -1237,6 +1280,9 @@ impl Default for App {
             render: RenderSettings::default(),
             export_png: false,
             slot: 1,
+            panel_bottom_open: true,
+            file_open: false,
+            viewport_rect: None,
             gizmo_mode: GizmoMode::Move,
             gizmo_drag: None,
             gizmo_axis: None,
@@ -1456,6 +1502,16 @@ impl App {
         let Some(segments) = gizmo_segments(vp, center, width, height) else {
             return false;
         };
+        // Gizmo hanya aktif bila pusat + sentuhannya di area viewport,
+        // bukan di atas panel atas/bawah.
+        if let Some(viewport) = self.viewport_rect {
+            let ppp = gfx.egui_ctx.pixels_per_point();
+            if !point_in_viewport(segments[0].0, viewport, ppp)
+                || !point_in_viewport(pos, viewport, ppp)
+            {
+                return false;
+            }
+        }
         let Some(axis) = pick_gizmo_axis(pos, &segments, GIZMO_PICK_PX) else {
             return false;
         };
@@ -1544,34 +1600,75 @@ fn ui(
     anim_playing: &mut bool,
     bone_segments: &[Option<((f32, f32), (f32, f32))>],
     status: &mut String,
-) -> bool {
+    panel_bottom_open: &mut bool,
+    file_open: &mut bool,
+) -> (bool, egui::Rect) {
     let mut changed = false;
-    // Target sentuh >= 40dp dan jarak antar kontrol rapat tapi tidak
-    // sesak di lebar HP ~360dp.
+    // v1.1: tombol lebih kecil tapi target sentuh tetap >= 36dp,
+    // font ringkas, panel dibatasi anggaran tinggi (panel_layout).
+    let layout = panel_layout(ctx.screen_rect().height(), *panel_bottom_open);
     ctx.style_mut(|style| {
-        style.spacing.interact_size.y = 40.0;
-        style.spacing.button_padding = egui::vec2(8.0, 6.0);
-        style.spacing.item_spacing = egui::vec2(6.0, 6.0);
+        style.spacing.interact_size = egui::vec2(36.0, 36.0);
+        style.spacing.button_padding = egui::vec2(6.0, 4.0);
+        style.spacing.item_spacing = egui::vec2(4.0, 4.0);
+        style.text_styles.insert(
+            egui::TextStyle::Body,
+            egui::FontId::proportional(13.0),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Button,
+            egui::FontId::proportional(13.0),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Small,
+            egui::FontId::proportional(11.0),
+        );
     });
-    egui::TopBottomPanel::top("atas").show(ctx, |ui| {
-        // Inset aman status bar Android (~28dp): tanpa ini baris pertama
-        // panel atas tertimpa jam/ikon status di HP.
-        ui.add_space(28.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(mode, Mode::Object, "Objek");
-            ui.selectable_value(mode, Mode::Sculpt, "Sculpt");
-            ui.selectable_value(mode, Mode::Paint, "Paint");
-            ui.selectable_value(mode, Mode::Pose, "Pose/Animasi");
-            ui.selectable_value(mode, Mode::Render, "Render");
-            ui.separator();
-            if ui.button("Undo").clicked() {
-                if history.undo(scene) {
-                    changed = true;
-                    *status = "Undo.".into();
-                } else {
-                    *status = "Tidak ada yang bisa di-undo.".into();
-                }
-            }
+    egui::TopBottomPanel::top("atas")
+        .resizable(false)
+        .max_height(layout.top_max)
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("atas-scroll")
+                .max_height(layout.top_max)
+                .show(ui, |ui| {
+                    // Inset aman status bar Android (~28dp).
+                    ui.add_space(28.0);
+                    // Mode dalam satu baris gulir horizontal: tidak lagi
+                    // membungkus jadi beberapa baris memenuhi layar.
+                    egui::ScrollArea::horizontal()
+                        .id_salt("mode-scroll")
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(mode, Mode::Object, "Objek");
+                                ui.selectable_value(mode, Mode::Sculpt, "Sculpt");
+                                ui.selectable_value(mode, Mode::Paint, "Paint");
+                                ui.selectable_value(mode, Mode::Pose, "Pose/Animasi");
+                                ui.selectable_value(mode, Mode::Render, "Render");
+                                ui.separator();
+                                if ui
+                                    .selectable_label(*file_open, "File")
+                                    .on_hover_text("Ekspor, impor, slot proyek")
+                                    .clicked()
+                                {
+                                    *file_open = !*file_open;
+                                }
+                                if ui.button("Undo").clicked() {
+                                    if history.undo(scene) {
+                                        changed = true;
+                                        *status = "Undo.".into();
+                                    } else {
+                                        *status = "Tidak ada yang bisa di-undo.".into();
+                                    }
+                                }
+                            });
+                        });
+                    // Menu File terlipat: ekspor/impor/slot/simpan/buka.
+                    if *file_open {
+                        egui::ScrollArea::horizontal()
+                            .id_salt("file-scroll")
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
             if ui.button("Ekspor OBJ").clicked() {
                 *status = match write_file("taliat3d.obj", &taliat3d_core::export_obj(scene)) {
                     Ok(p) => format!("OBJ tersimpan: {}", p.display()),
@@ -1634,13 +1731,53 @@ fn ui(
                     Err(e) => *status = format!("Buka slot {} gagal: {e}", slot),
                 }
             }
+                                });
+                            });
+                    }
+                    // Status kecil satu baris terpotong.
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&*status).small(),
+                        )
+                        .truncate(),
+                    );
+                });
         });
-        // Status satu baris terpotong: path panjang tidak lagi memakan
-        // dua baris besar di panel atas.
-        ui.add(egui::Label::new(&*status).truncate());
-    });
 
-    egui::TopBottomPanel::bottom("bawah").show(ctx, |ui| {
+    egui::TopBottomPanel::bottom("bawah")
+        .resizable(false)
+        .max_height(layout.bottom_max)
+        .show(ctx, |ui| {
+            // Header lipat selalu tampil; isi panel di bawahnya bisa
+            // disembunyikan dan digulir internal (maks 45% layar).
+            ui.horizontal(|ui| {
+                let label = if *panel_bottom_open {
+                    "Sembunyi"
+                } else {
+                    "Tampil"
+                };
+                if ui.button(label).clicked() {
+                    *panel_bottom_open = !*panel_bottom_open;
+                }
+                let active_vertices = scene.objects[scene.active].mesh.vertices.len();
+                let total_vertices: usize =
+                    scene.objects.iter().map(|o| o.mesh.vertices.len()).sum();
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "{} · Vertex: {active_vertices} (total {total_vertices})",
+                            scene.objects[scene.active].name
+                        ))
+                        .small(),
+                    )
+                    .truncate(),
+                );
+            });
+            if *panel_bottom_open {
+                egui::ScrollArea::vertical()
+                    .id_salt("bawah-scroll")
+                    .max_height(layout.bottom_scroll_max)
+                    .show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             if ui.button("+ Sphere").clicked() {
                 history.push(scene);
@@ -1776,12 +1913,6 @@ fn ui(
         });
         // Daftar objek: tap nama untuk menjadikannya aktif.
         ui.horizontal_wrapped(|ui| {
-            let active_vertices = scene.objects[scene.active].mesh.vertices.len();
-            let total_vertices: usize =
-                scene.objects.iter().map(|o| o.mesh.vertices.len()).sum();
-            ui.label(format!("Vertex: {active_vertices} (total {total_vertices})"));
-        });
-        ui.horizontal_wrapped(|ui| {
             ui.label("Objek:");
             for i in 0..scene.objects.len() {
                 let name = scene.objects[i].name.clone();
@@ -1813,9 +1944,9 @@ fn ui(
                 } else {
                     scene.objects[scene.active].color == rgb
                 };
-                // Swatch 40x40 tanpa teks: 6 preset + picker muat satu
+                // Swatch 36x36 tanpa teks: 6 preset + picker muat satu
                 // baris di 360dp (nama tetap ada sebagai tooltip).
-                let button = egui::Button::new("").fill(fill).min_size(egui::vec2(40.0, 40.0));
+                let button = egui::Button::new("").fill(fill).min_size(egui::vec2(36.0, 36.0));
                 let button = if selected {
                     button.stroke(egui::Stroke::new(2.0_f32, egui::Color32::WHITE))
                 } else {
@@ -1886,7 +2017,7 @@ fn ui(
                         for (value, label) in row {
                             if ui
                                 .add_sized(
-                                    [cell, 40.0],
+                                    [cell, 36.0],
                                     egui::Button::new(*label)
                                         .selected(*brush == *value),
                                 )
@@ -2242,14 +2373,23 @@ fn ui(
         }
         // Inset aman gesture bar Android di bawah panel.
         ui.add_space(16.0);
-    });
-    if let Some(segments) = gizmo {
+                    });
+            }
+        });
+    // Area tersisa di antara panel = viewport; gizmo/tulang di-clip ke sini.
+    let viewport = ctx.available_rect();
+    if let Some(segments) = gizmo.filter(|segments| {
+        // Hanya gambar bila pusat gizmo di area viewport, bukan panel.
+        point_in_viewport(segments[0].0, viewport, ctx.pixels_per_point())
+    }) {
         // Segmen dalam piksel fisik; painter egui memakai points.
         let ppp = ctx.pixels_per_point();
-        let painter = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
-            egui::Id::new("gizmo"),
-        ));
+        let painter = ctx
+            .layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("gizmo"),
+            ))
+            .with_clip_rect(viewport);
         let colors = [
             egui::Color32::from_rgb(230, 64, 64),  // X merah
             egui::Color32::from_rgb(77, 230, 77),  // Y hijau
@@ -2313,12 +2453,17 @@ fn ui(
         // Tulang mode Pose: garis kuning head->tail, tulang aktif
         // putih lebih tebal + label namanya di head.
         let ppp = ctx.pixels_per_point();
-        let painter = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
-            egui::Id::new("tulang"),
-        ));
+        let painter = ctx
+            .layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("tulang"),
+            ))
+            .with_clip_rect(viewport);
         for (i, segment) in bone_segments.iter().enumerate() {
             let Some((a, b)) = segment else { continue };
+            if !point_in_viewport(*a, viewport, ppp) {
+                continue;
+            }
             let a = egui::pos2(a.0 / ppp, a.1 / ppp);
             let b = egui::pos2(b.0 / ppp, b.1 / ppp);
             let active = i == *active_bone;
@@ -2349,7 +2494,7 @@ fn ui(
             painter.circle_filled(b, 3.5, color);
         }
     }
-    changed
+    (changed, viewport)
 }
 
 impl App {
@@ -2369,6 +2514,9 @@ impl App {
             render,
             export_png,
             slot,
+            panel_bottom_open,
+            file_open,
+            viewport_rect,
             gizmo_mode,
             gizmo_axis,
             active_bone,
@@ -2461,7 +2609,7 @@ impl App {
         }
         let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
         let full_output = gfx.egui_ctx.run(raw_input, |ctx| {
-            if ui(
+            let (ui_changed, viewport) = ui(
                 ctx,
                 scene,
                 history,
@@ -2485,7 +2633,11 @@ impl App {
                 anim_playing,
                 &bone_segments,
                 status,
-            ) {
+                panel_bottom_open,
+                file_open,
+            );
+            *viewport_rect = Some(viewport);
+            if ui_changed {
                 *dirty = true;
                 *autosave_pending = true;
             }
@@ -3152,6 +3304,39 @@ mod tests {
         // Segmen degenerat (sumbu menghadap kamera) aman.
         let dot = ((400.0, 300.0), (400.0, 300.0));
         assert_eq!(screen_delta_to_axis_world((0.0, 0.0), (100.0, 0.0), dot), 0.0);
+    }
+
+    #[test]
+    fn panel_layout_guarantees_viewport_space() {
+        // Portrait HP, landscape pendek, dan desktop: panel bawah
+        // terbuka maks 45%, total panel maks 60%, viewport min 40%.
+        for h in [873.0, 400.0, 1000.0, 240.0] {
+            let open = panel_layout(h, true);
+            assert!(open.bottom_max <= h * 0.45 + 1e-4, "{h} {open:?}");
+            assert!(open.top_max + open.bottom_max <= h * 0.60 + 1e-4, "{h} {open:?}");
+            assert!((open.viewport_min - h * 0.40).abs() < 1e-4);
+            assert!(open.bottom_scroll_max < open.bottom_max);
+            let closed = panel_layout(h, false);
+            assert!(closed.bottom_max <= 56.0, "{h} {closed:?}");
+            assert!(closed.top_max <= 160.0, "{h} {closed:?}");
+            assert!(closed.top_max + closed.bottom_max <= h * 0.60 + 1e-4 || h < 400.0, "{h} {closed:?}");
+        }
+        // Angka konkret portrait ~873dp (screenshot Pova 7).
+        let layout = panel_layout(873.0, true);
+        assert!((layout.bottom_max - 392.85).abs() < 0.01);
+        assert!((layout.top_max - 130.95).abs() < 0.01);
+        assert!((layout.viewport_min - 349.2).abs() < 0.01);
+    }
+
+    #[test]
+    fn gizmo_center_must_be_inside_viewport() {
+        // Viewport di antara panel: y 131..524 points, ppp 2.75.
+        let viewport = egui::Rect::from_min_max(egui::pos2(0.0, 131.0), egui::pos2(393.0, 524.0));
+        assert!(point_in_viewport((540.0, 900.0), viewport, 2.75));
+        // Pusat di panel bawah (screenshot v1.0) ditolak.
+        assert!(!point_in_viewport((540.0, 1600.0), viewport, 2.75));
+        // Pusat di panel atas juga ditolak.
+        assert!(!point_in_viewport((540.0, 200.0), viewport, 2.75));
     }
 
     #[test]
