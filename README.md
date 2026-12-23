@@ -5,8 +5,8 @@ Aplikasi Android modeling + sculpting 3D di HP, full Rust — singkatan dari
 kelas Helio G99. Hasil kerja bisa diekspor (OBJ) dan dilanjutkan di
 Blender desktop.
 
-Status: **v0.2 — primitive & brush lebih lengkap, warna per objek,
-daftar objek, impor OBJ**. v0.1 sudah dites normal di Tecno Pova 7 4G
+Status: **v0.3 — subdivisi mesh, gizmo transform sentuh, brush Crease,
+slot proyek 1/2/3**. v0.1 dan v0.2 sudah dites normal di Tecno Pova 7 4G
 (Android 16); APK arm64 dibangun dan diverifikasi di GitHub Actions,
 termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
 
@@ -24,35 +24,46 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
 - **Mode Sculpt** (awal): usap satu jari di objek untuk membentuk.
   Brush: Draw (menonjolkan searah permukaan), Smooth (menghaluskan),
   Grab (menarik), Inflate (mengembang sepanjang normal),
-  Flatten (meratakan ke bidang singgung).
+  Flatten (meratakan ke bidang singgung), Crease (lekukan tajam).
   Atur ukuran & kekuatan brush dengan slider bawah.
 - **Dua jari**: orbit + pinch zoom, di mode apa pun.
-- **Mode Objek**: satu jari orbit; slider bawah untuk geser/putar/skala
-  objek aktif.
+- **Mode Objek**: satu jari orbit; seret panah gizmo X/Y/Z (merah/hijau/
+  biru) di pusat objek aktif untuk geser/putar/skala sepanjang sumbu
+  (tombol Geser/Putar/Skala di panel bawah); slider bawah tetap ada
+  sebagai cadangan.
 - **+ Sphere / + Cube / + Cylinder / + Cone / + Plane**, **Ganti objek**,
   **Hapus** di panel bawah. Objek aktif tampil lebih terang.
 - **Daftar objek** di panel bawah: tap nama objek untuk menjadikannya aktif.
 - **Warna**: preset material sekali tap untuk objek aktif; tersimpan di
   file proyek dan ikut ekspor OBJ (komentar `taliat3d-color` + `usemtl`).
+- **Subdivide** di panel bawah: membagi tiap segitiga objek aktif jadi 4
+  (titik tengah bersama, tanpa retak) supaya sculpt lebih halus;
+  ditolak dengan pesan bila hasilnya melebihi 250.000 vertex.
+  Bisa di-undo.
 - **Undo** di panel atas (riwayat sampai 30 langkah).
 - **Ekspor OBJ**: menyimpan `taliat3d.obj`; **Impor OBJ**: membaca
   `taliat3d.obj` dari folder yang sama menjadi objek baru (vertex+face,
   material/UV diabaikan, semua objek di file digabung jadi satu);
   **Simpan/Buka**:
-  `taliat3d-project.txt`. Aplikasi mencoba folder
+  `taliat3d-project-1.txt` / `-2.txt` / `-3.txt` sesuai pemilih
+  **Slot: 1 2 3** di panel atas (file lama `taliat3d-project.txt`
+  tidak lagi dibaca; draft autosave tetap file terpisah).
+  Aplikasi mencoba folder
   `Download/Taliat3D` dulu; bila ditolak Android (scoped storage),
   jatuh ke `Android/data/com.pedjoeangsolo.taliat3d/files/Taliat3D`.
   Path persisnya selalu ditampilkan di panel atas setelah berhasil/gagal.
 
-## Batasan v0.2
+## Batasan v0.3
 
-- Primitive sphere/cube/cylinder/cone/plane; belum subdivisi/remesh,
-  jadi sculpt di cube/cylinder/cone terasa kasar (vertex sedikit).
-- Transform lewat slider, belum gizmo sentuh.
+- Primitive sphere/cube/cylinder/cone/plane; subdivisi manual per objek
+  (belum remesh otomatis), sculpt tetap kasar sebelum di-subdivide.
+- Gizmo sentuh sederhana: panah sumbu saja, tanpa ring putar/kubus skala
+  dan tanpa penanda sumbu terpilih; sumbu yang menghadap kamera sulit
+  diseret, orbit sedikit dulu.
 - Warna material preset saja; belum tekstur/UV, edit mode,
   rigging, animasi, render realistis.
 - Impor OBJ dasar: hanya vertex+face, satu objek gabungan per file.
-- Nama file ekspor/proyek tetap (menimpa file sebelumnya).
+- Nama file ekspor tetap; proyek 3 slot tetap (menimpa slot yang sama).
 - Satu APK arm64 saja (HP 64-bit); emulator x86_64 hanya untuk smoke test CI.
 
 ## Referensi fitur
@@ -65,8 +76,9 @@ dan brush. Clean-room: tidak ada kode, aset, atau ikon mereka yang disalin.
 ## Struktur
 
 - `crates/core` (`taliat3d-core`) — mesh, primitive (sphere, cube,
-  cylinder, cone, plane), scene/objek + warna, raycast, brush sculpt
-  (Draw/Smooth/Grab/Inflate/Flatten), undo, ekspor/impor OBJ,
+  cylinder, cone, plane), subdivisi, scene/objek + warna, raycast,
+  brush sculpt (Draw/Smooth/Grab/Inflate/Flatten/Crease), undo,
+  ekspor/impor OBJ,
   simpan/buka proyek (file lama tanpa warna tetap terbaca).
   Murni Rust, tanpa dependensi grafis/Android.
 - `crates/app` (`taliat3d-app`) — aplikasi wgpu + winit + egui;
@@ -91,11 +103,11 @@ menjalankan smoke test emulator (install, launch, tap/swipe, screenshot,
 logcat) sebagai job terpisah `continue-on-error` — GPU runner bisa tidak
 mendukung wgpu, jadi kegagalan emulator bukan bukti aplikasi rusak di HP.
 
-## Roadmap (di luar v0.2)
+## Roadmap (di luar v0.3)
 
-- Gizmo transform sentuh penuh (ala Prisma3D)
-- Subdivisi/remesh supaya sculpt primitive kasar jadi halus
-- Brush Crease dan brush Blender lain
+- Gizmo transform sentuh penuh (ring putar, kubus skala, penanda sumbu)
+- Remesh otomatis / subdivisi adaptif
+- Brush Blender lain (Pinch, Clay, dll.)
 - Warna bebas (color picker), material lebih kaya
 - Edit mode vertex/edge/face, ekspor STL/glTF
 - Tekstur/UV, rigging, animasi
