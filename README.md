@@ -7,8 +7,9 @@ Aplikasi Android modeling + sculpting 3D di HP, full Rust — singkatan dari
 kelas Helio G99. Hasil kerja bisa diekspor (OBJ/STL/glTF) dan dilanjutkan di
 Blender desktop.
 
-Status: **v0.6 — Remesh sederhana, Mask sculpt, brush Snake Hook,
-penanda sumbu gizmo aktif + ring putar, Gabung objek**. MCP server
+Status: **v0.7 — fokus karakter detail: Vertex Paint, template
+Karakter, Detail+/Detail-, tampilan material Tanah Liat/Kulit/Logam**.
+MCP server
 ditunda atas keputusan pemilik sampai aplikasi 100% siap pakai. v0.1 dan v0.2
 sudah dites normal di Tecno Pova 7 4G
 (Android 16); APK arm64 dibangun dan diverifikasi di GitHub Actions,
@@ -25,6 +26,18 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
 
 ## Cara pakai dasar
 
+- **Bikin karakter**: tap **+ Karakter** untuk susunan awal Kepala,
+  Badan, Lengan Kiri/Kanan, Kaki Kiri/Kanan (Kepala aktif, Symmetry X
+  langsung menyala). Sculpt tiap bagian, **Detail+** untuk menambah
+  kepadatan mesh sebelum detail wajah/rambut/baju, **Detail-** untuk
+  menguranginya lagi, lalu mode **Paint** untuk mewarnai kulit, mata,
+  rambut, dan pakaian langsung di permukaan. **Gabung** bila ingin
+  menyatukannya jadi satu mesh sebelum ekspor.
+- **Mode Paint**: usap permukaan untuk mewarnai vertex dengan warna
+  aktif dari baris **Warna** (preset atau picker Bebas); ukuran &
+  kekuatan cat dari slider, Symmetry X mencerminkan stroke, area
+  termask tidak ikut terwarnai. Warna cat tersimpan di file proyek
+  dan ikut ekspor OBJ (`v x y z r g b`) serta glTF (`COLOR_0`).
 - **Mode Sculpt** (awal): usap satu jari di objek untuk membentuk.
   Brush: Draw (menonjolkan searah permukaan), Smooth (menghaluskan),
   Grab (menarik), Inflate (mengembang sepanjang normal),
@@ -53,8 +66,12 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
   terhadap bidang sumbu tersebut lewat titik asal, lalu menjadikannya
   aktif. Keduanya bisa di-undo.
 - **Warna**: swatch preset sekali tap, atau warna bebas lewat color
-  picker **Bebas** di baris yang sama, untuk objek aktif; tersimpan di
-  file proyek dan ikut ekspor OBJ (komentar `taliat3d-color` + `usemtl`).
+  picker **Bebas** di baris yang sama, untuk objek aktif (di mode
+  Paint: warna cat); tersimpan di file proyek dan ikut ekspor OBJ
+  (komentar `taliat3d-color` + `usemtl`, plus vertex color bila dicat).
+- **Tampilan**: Tanah Liat / Kulit / Logam — preset shading viewport
+  (ambient/diffuse/specular/fresnel sederhana), hanya tampilan,
+  tidak mengubah mesh atau file ekspor.
 - **Remesh** di panel bawah: subdivisi sekali (bila masih di bawah
   batas 250.000 vertex) lalu penghalusan Taubin terbatas supaya
   topologi lebih rata untuk sculpt berikutnya; area termask dan tepi
@@ -62,10 +79,12 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
   lubang dan tidak menyatukan permukaan yang bersinggungan.
   **Gabung**: menyatukan semua objek jadi satu mesh (transform
   diterapkan, nama/warna objek aktif). Keduanya bisa di-undo.
-- **Subdivide** di panel bawah: membagi tiap segitiga objek aktif jadi 4
+- **Detail+** di panel bawah: membagi tiap segitiga objek aktif jadi 4
   (titik tengah bersama, tanpa retak) supaya sculpt lebih halus;
   ditolak dengan pesan bila hasilnya melebihi 250.000 vertex.
-  Bisa di-undo.
+  **Detail-**: decimation sederhana berbasis penggabungan vertex
+  grid (detail halus bisa hilang). Keduanya bisa di-undo, dan jumlah
+  vertex objek aktif + total scene tampil di panel bawah.
 - **Undo** di panel atas (riwayat sampai 30 langkah).
 - **Ekspor OBJ**: menyimpan `taliat3d.obj`; **Ekspor STL**: menyimpan
   `taliat3d.stl` di folder yang sama (mis. untuk 3D printing);
@@ -83,7 +102,7 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
   jatuh ke `Android/data/com.pedjoeangsolo.taliat3d/files/Taliat3D`.
   Path persisnya selalu ditampilkan di panel atas setelah berhasil/gagal.
 
-## Batasan v0.6
+## Batasan v0.7
 
 - Primitive sphere/cube/cylinder/cone/plane/torus; remesh masih
   sederhana (subdivisi + penghalusan, bukan voxel/adaptif), sculpt
@@ -91,8 +110,11 @@ termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
 - Gizmo sentuh: panah sumbu + penanda sumbu aktif + ring putar visual,
   belum kubus skala dan ring belum bisa diseret langsung; sumbu yang
   menghadap kamera sulit diseret, orbit sedikit dulu.
-- Warna material polos (preset + color picker); belum tekstur/UV,
-  edit mode, rigging, animasi, render realistis.
+- Vertex paint per-vertex (ketajaman warna mengikuti kepadatan mesh);
+  belum tekstur/UV, edit mode, rigging, animasi, render realistis.
+  Detail- adalah penggabungan vertex grid kasar, bukan multires
+  sejati: naik-turun Detail tidak mengembalikan bentuk persis.
+  Tampilan material adalah preset shading, bukan shader node.
 - Symmetry sculpt baru sumbu X; mirror per objek aktif saja.
 - Impor OBJ dasar: hanya vertex+face, satu objek gabungan per file.
 - Nama file ekspor tetap; proyek 3 slot tetap (menimpa slot yang sama).
@@ -109,11 +131,12 @@ dan brush. Clean-room: tidak ada kode, aset, atau ikon mereka yang disalin.
 
 - `crates/core` (`taliat3d-core`) — mesh, primitive (sphere, cube,
   cylinder, cone, plane, torus), subdivisi, scene/objek + warna,
-  duplikat, mirror, gabung objek, remesh sederhana, raycast,
+  duplikat, mirror, gabung objek, remesh sederhana, template
+  karakter, decimation grid, raycast,
   brush sculpt (Draw/Smooth/Grab/Inflate/Flatten/Crease/Pinch/Clay/
-  Snake Hook) + Symmetry X + Mask per-vertex, undo,
-  ekspor OBJ/STL/glTF, impor OBJ,
-  simpan/buka proyek (file lama tanpa warna/mask tetap terbaca).
+  Snake Hook) + Symmetry X + Mask + Vertex Paint per-vertex, undo,
+  ekspor OBJ (termasuk vertex color)/STL/glTF (COLOR_0), impor OBJ,
+  simpan/buka proyek (file lama tanpa warna/mask/cat tetap terbaca).
   Murni Rust, tanpa dependensi grafis/Android.
 - `crates/app` (`taliat3d-app`) — aplikasi wgpu + winit + egui;
   `android_main` via android-activity (GameActivity), desktop untuk dev.
@@ -139,16 +162,16 @@ menjalankan smoke test emulator (install, launch, tap/swipe, screenshot,
 logcat) sebagai job terpisah `continue-on-error` — GPU runner bisa tidak
 mendukung wgpu, jadi kegagalan emulator bukan bukti aplikasi rusak di HP.
 
-## Roadmap (di luar v0.6)
+## Roadmap (di luar v0.7)
 
 - Gizmo transform sentuh penuh (ring bisa diseret, kubus skala)
 - Voxel remesh / subdivisi adaptif
 - Brush Blender lain, symmetry sumbu Y/Z
 - MCP server tertanam di aplikasi (DITUNDA sampai aplikasi 100%
   siap pakai, atas keputusan pemilik)
-- Material lebih kaya
+- Material lebih kaya, tekstur/UV
 - Edit mode vertex/edge/face
-- Tekstur/UV, rigging, animasi
+- Rigging, animasi, render real-time + compositing ringan
 
 ## Lisensi
 
