@@ -193,17 +193,157 @@ fn point_in_viewport(pos_px: (f32, f32), viewport: egui::Rect, pixels_per_point:
     viewport.contains(egui::pos2(pos_px.0 / ppp, pos_px.1 / ppp))
 }
 
-fn view_projection(yaw: f32, pitch: f32, distance: f32, width: u32, height: u32) -> Mat4 {
+fn view_projection(
+    yaw: f32,
+    pitch: f32,
+    distance: f32,
+    target: Vec3,
+    width: u32,
+    height: u32,
+) -> Mat4 {
     let eye = [
-        distance * pitch.cos() * yaw.sin(),
-        distance * pitch.sin(),
-        distance * pitch.cos() * yaw.cos(),
+        target[0] + distance * pitch.cos() * yaw.sin(),
+        target[1] + distance * pitch.sin(),
+        target[2] + distance * pitch.cos() * yaw.cos(),
     ];
     let aspect = width.max(1) as f32 / height.max(1) as f32;
     mul(
         perspective(50f32.to_radians(), aspect, 0.05, 100.0),
-        look_at(eye, [0.0; 3], [0.0, 1.0, 0.0]),
+        look_at(eye, target, [0.0, 1.0, 0.0]),
     )
+}
+
+/// Pandangan cepat ala numpad Blender: (yaw, pitch, jarak, target).
+/// Depan = kamera di +Z melihat -Z; Samping = kamera di +X;
+/// Atas = pitch hampir 90 derajat (dijaga di bawah singularitas
+/// look_at); Perspektif = sudut awal aplikasi.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ViewPreset {
+    Front,
+    Side,
+    Top,
+    Perspective,
+}
+
+fn view_preset(preset: ViewPreset) -> (f32, f32, f32, Vec3) {
+    match preset {
+        ViewPreset::Front => (0.0, 0.0, 4.5, [0.0; 3]),
+        ViewPreset::Side => (std::f32::consts::FRAC_PI_2, 0.0, 4.5, [0.0; 3]),
+        ViewPreset::Top => (0.0, 1.45, 4.5, [0.0; 3]),
+        ViewPreset::Perspective => (0.6, 0.45, 4.5, [0.0; 3]),
+    }
+}
+
+/// Geser target kamera (pan ala Blender, Shift+drag tengah): drag
+/// kanan/bawah menggeser adegan mengikuti jari, jadi target bergerak
+/// berlawanan arah kanan kamera dan searah atas kamera. Skala piksel
+/// -> dunia dari tinggi frustum di jarak target.
+fn pan_target(
+    target: Vec3,
+    right: Vec3,
+    up: Vec3,
+    dx_px: f32,
+    dy_px: f32,
+    distance: f32,
+    viewport_height_px: f32,
+) -> Vec3 {
+    let world_per_px =
+        2.0 * distance.max(0.1) * (25f32.to_radians()).tan() / viewport_height_px.max(1.0);
+    let mut out = target;
+    for i in 0..3 {
+        out[i] = (out[i] - right[i] * dx_px * world_per_px
+            + up[i] * dy_px * world_per_px)
+            .clamp(-5.0, 5.0);
+    }
+    out
+}
+
+/// Rotasi X baru untuk menegakkan model Z-up (impor AssetStudio:
+/// tinggi di sumbu Z, masuk rebahan di Taliat3D yang Y-up).
+/// Menambah -90 derajat ke rotasi X memetakan +Z ke +Y dan +Y ke
+/// -Z. Manual lewat tombol, bukan deteksi otomatis, supaya OBJ
+/// Y-up normal (Blender/Taliat3D) tidak pernah diubah diam-diam.
+/// Hasil dinormalkan ke -pi..pi.
+fn upright_rotation_x(current: f32) -> f32 {
+    let r = (current - std::f32::consts::FRAC_PI_2)
+        .rem_euclid(std::f32::consts::TAU);
+    if r > std::f32::consts::PI {
+        r - std::f32::consts::TAU
+    } else {
+        r
+    }
+}
+
+/// Orientasi layar dari ukuran points egui.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Orientation {
+    Portrait,
+    Landscape,
+}
+
+fn orientation_of(width: f32, height: f32) -> Orientation {
+    if width > height {
+        Orientation::Landscape
+    } else {
+        Orientation::Portrait
+    }
+}
+
+/// Anggaran layout dua orientasi (v1.4, ala Blender):
+/// - Landscape: header tipis, toolbar mode vertikal kiri 76dp,
+///   Properties kanan 300dp (maks 36% lebar) atau 44dp saat dilipat,
+///   status bar bawah tipis; viewport tengah sisanya.
+/// - Portrait: seperti v1.2/v1.3, panel bawah maks 45%.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct UiLayout {
+    orientation: Orientation,
+    header_max: f32,
+    toolbar_width: f32,
+    properties_width: f32,
+    bottom_max: f32,
+    bottom_scroll_max: f32,
+    viewport_min_width: f32,
+    viewport_min_height: f32,
+}
+
+fn ui_layout(width: f32, height: f32, properties_open: bool) -> UiLayout {
+    let w = width.max(1.0);
+    let h = height.max(1.0);
+    match orientation_of(w, h) {
+        Orientation::Landscape => {
+            let toolbar_width = 76.0_f32.min(w * 0.2);
+            let properties_width = if properties_open {
+                300.0_f32.min(w * 0.36)
+            } else {
+                44.0
+            };
+            let header_max = 76.0_f32.min(h * 0.3);
+            let bottom_max = 34.0_f32.min(h * 0.15);
+            UiLayout {
+                orientation: Orientation::Landscape,
+                header_max,
+                toolbar_width,
+                properties_width,
+                bottom_max,
+                bottom_scroll_max: (h - header_max - bottom_max).max(0.0),
+                viewport_min_width: (w - toolbar_width - properties_width).max(0.0),
+                viewport_min_height: (h - header_max - bottom_max).max(0.0),
+            }
+        }
+        Orientation::Portrait => {
+            let panel = panel_layout(h, properties_open);
+            UiLayout {
+                orientation: Orientation::Portrait,
+                header_max: panel.top_max,
+                toolbar_width: 0.0,
+                properties_width: w,
+                bottom_max: panel.bottom_max,
+                bottom_scroll_max: panel.bottom_scroll_max,
+                viewport_min_width: w,
+                viewport_min_height: panel.viewport_min,
+            }
+        }
+    }
 }
 
 /// Titik dunia -> piksel fisik layar. None bila di belakang kamera.
@@ -1333,12 +1473,20 @@ struct App {
     yaw: f32,
     pitch: f32,
     distance: f32,
+    // Target orbit/pan kamera (v1.4): pan dua jari menggeser ini.
+    target: Vec3,
     // input
     touches: HashMap<u64, (f32, f32)>,
     ui_touches: std::collections::HashSet<u64>,
     pinch_distance: Option<f32>,
+    // Titik tengah dua jari frame sebelumnya, untuk pan/orbit dua jari.
+    two_finger_mid: Option<(f32, f32)>,
+    // Awal sentuhan satu jari (posisi, waktu) untuk deteksi tap pilih
+    // objek di mode Objek.
+    tap_start: Option<((f32, f32), std::time::Instant)>,
     mouse_pos: (f32, f32),
     mouse_down: bool,
+    mouse_pan: bool,
     // stroke sculpt berjalan
     stroke_pushed: bool,
     grab_center: Option<Vec3>,
@@ -1378,16 +1526,20 @@ impl Default for App {
             anim_frame: 0.0,
             anim_playing: false,
             anim_last: None,
-            status: "Mode Sculpt: usap sphere untuk membentuk. Dua jari = orbit/zoom.".into(),
+            status: "Sculpt: usap untuk membentuk. Dua jari = orbit/zoom, mode Objek satu jari = orbit.".into(),
             dirty: true,
             yaw: 0.6,
             pitch: 0.45,
             distance: 4.5,
+            target: [0.0; 3],
             touches: HashMap::new(),
             ui_touches: Default::default(),
             pinch_distance: None,
+            two_finger_mid: None,
+            tap_start: None,
             mouse_pos: (0.0, 0.0),
             mouse_down: false,
+            mouse_pan: false,
             stroke_pushed: false,
             grab_center: None,
             grab_prev_world: None,
@@ -1402,11 +1554,11 @@ impl App {
     fn camera(&self) -> (Vec3, Vec3, Vec3, Vec3) {
         // (eye, forward, right, up)
         let eye = [
-            self.distance * self.pitch.cos() * self.yaw.sin(),
-            self.distance * self.pitch.sin(),
-            self.distance * self.pitch.cos() * self.yaw.cos(),
+            self.target[0] + self.distance * self.pitch.cos() * self.yaw.sin(),
+            self.target[1] + self.distance * self.pitch.sin(),
+            self.target[2] + self.distance * self.pitch.cos() * self.yaw.cos(),
         ];
-        let forward = taliat3d_core::normalize(taliat3d_core::sub([0.0; 3], eye));
+        let forward = taliat3d_core::normalize(taliat3d_core::sub(self.target, eye));
         let right = taliat3d_core::normalize(taliat3d_core::cross(forward, [0.0, 1.0, 0.0]));
         let up = taliat3d_core::cross(right, forward);
         (eye, forward, right, up)
@@ -1431,6 +1583,58 @@ impl App {
     fn orbit(&mut self, dx: f32, dy: f32) {
         self.yaw -= dx * 0.008;
         self.pitch = (self.pitch + dy * 0.008).clamp(-1.45, 1.45);
+    }
+
+    /// Pan kamera ala Blender: geser target mengikuti drag.
+    fn pan(&mut self, dx: f32, dy: f32) {
+        let Some(gfx) = &self.gfx else { return };
+        let (_, _, right, up) = self.camera();
+        self.target = pan_target(
+            self.target,
+            right,
+            up,
+            dx,
+            dy,
+            self.distance,
+            gfx.config.height as f32,
+        );
+    }
+
+    /// Tap di mode Objek: pilih objek terdekat di bawah jari
+    /// (raycast core yang sama dengan sculpt). Tap di area kosong
+    /// tidak mengubah pilihan.
+    fn tap_select(&mut self, pos: (f32, f32)) {
+        if self.mode != Mode::Object {
+            return;
+        }
+        if let Some(viewport) = self.viewport_rect {
+            let Some(gfx) = &self.gfx else { return };
+            if !point_in_viewport(pos, viewport, gfx.egui_ctx.pixels_per_point()) {
+                return;
+            }
+        }
+        let Some(gfx) = &self.gfx else { return };
+        let (origin, dir) = self.ray(pos.0, pos.1, gfx.config.width, gfx.config.height);
+        let mut best: Option<(f32, usize)> = None;
+        for (i, obj) in self.scene.objects.iter().enumerate() {
+            let (local_origin, local_dir) =
+                taliat3d_core::inverse_transform_ray(obj, origin, dir);
+            if let Some((t, _)) = taliat3d_core::raycast(&obj.mesh, local_origin, local_dir) {
+                // t lokal diskala rata-rata scale agar sebanding antar objek.
+                let avg_scale = (obj.scale[0] + obj.scale[1] + obj.scale[2]) / 3.0;
+                let dist = t * avg_scale.max(1e-6);
+                if best.is_none_or(|(b, _)| dist < b) {
+                    best = Some((dist, i));
+                }
+            }
+        }
+        if let Some((_, i)) = best {
+            if i != self.scene.active {
+                self.scene.active = i;
+                self.dirty = true;
+                self.status = format!("Objek aktif: {}", self.scene.objects[i].name);
+            }
+        }
     }
 
     /// Satu titik stroke sculpt di posisi piksel (x, y).
@@ -1585,7 +1789,7 @@ impl App {
         }
         let Some(gfx) = &self.gfx else { return false };
         let (width, height) = (gfx.config.width, gfx.config.height);
-        let vp = view_projection(self.yaw, self.pitch, self.distance, width, height);
+        let vp = view_projection(self.yaw, self.pitch, self.distance, self.target, width, height);
         let center = self.scene.objects[self.scene.active].position;
         let Some(segments) = gizmo_segments(vp, center, width, height) else {
             return false;
@@ -1699,6 +1903,636 @@ fn slider_row(
     response.expect("slider_row selalu merender slider")
 }
 
+/// Isi panel Properties (objek, transform, brush, pose, render).
+/// Dipakai panel bawah di portrait dan panel kanan di landscape
+/// (v1.4) supaya tidak ada fitur yang hilang di salah satu orientasi.
+#[allow(clippy::too_many_arguments)]
+fn properties_content(
+    ui: &mut egui::Ui,
+    scene: &mut Scene,
+    history: &mut History,
+    mode: &mut Mode,
+    brush: &mut Brush,
+    brush_radius: &mut f32,
+    brush_strength: &mut f32,
+    symmetry_x: &mut bool,
+    mask_mode: &mut bool,
+    paint_color: &mut Vec3,
+    material: &mut MaterialView,
+    render: &mut RenderSettings,
+    export_png: &mut bool,
+    gizmo_mode: &mut GizmoMode,
+    active_bone: &mut usize,
+    anim_frame: &mut f32,
+    anim_playing: &mut bool,
+    status: &mut String,
+) -> bool {
+    let mut changed = false;
+
+ui.horizontal_wrapped(|ui| {
+    if ui.button("+ Sphere").clicked() {
+        history.push(scene);
+        scene.add_sphere();
+        changed = true;
+    }
+    if ui.button("+ Cube").clicked() {
+        history.push(scene);
+        scene.add_cube();
+        changed = true;
+    }
+    if ui.button("+ Cyl").clicked() {
+        history.push(scene);
+        scene.add_cylinder();
+        changed = true;
+    }
+    if ui.button("+ Cone").clicked() {
+        history.push(scene);
+        scene.add_cone();
+        changed = true;
+    }
+    if ui.button("+ Plane").clicked() {
+        history.push(scene);
+        scene.add_plane();
+        changed = true;
+    }
+    if ui.button("+ Torus").clicked() {
+        history.push(scene);
+        scene.add_torus();
+        changed = true;
+    }
+    if ui.button("+ Karakter").clicked() {
+        history.push(scene);
+        scene.add_character();
+        // Karakter simetris: Symmetry X langsung menyala.
+        *symmetry_x = true;
+        *anim_playing = false;
+        *anim_frame = 0.0;
+        *mode = Mode::Sculpt;
+        changed = true;
+        *status =
+            "Template karakter + rig: Kepala aktif, Symmetry X menyala. Sculpt, lalu Pose!".into();
+    }
+});
+// Baris aksi objek terpisah dari primitive supaya tidak overflow.
+ui.horizontal_wrapped(|ui| {
+    if ui.button("Ganti").clicked() {
+        scene.cycle_active();
+        changed = true;
+    }
+    if ui.button("Hapus").clicked() {
+        history.push(scene);
+        scene.delete_active();
+        changed = true;
+    }
+    if ui.button("Detail+").clicked() {
+        // History core tidak punya pop: snapshot dulu, push hanya
+        // bila berhasil agar Err tidak meninggalkan undo kosong.
+        let before = scene.clone();
+        match scene.subdivide_active() {
+            Ok(total_vertices) => {
+                history.push(&before);
+                changed = true; // rebuild buffer + autosave draft
+                *status =
+                    format!("Detail+ selesai: sekarang {total_vertices} vertex.");
+            }
+            Err(e) => *status = e,
+        }
+    }
+    if ui.button("Detail-").clicked() {
+        let before = scene.clone();
+        match scene.decimate_active() {
+            Ok(total_vertices) => {
+                history.push(&before);
+                changed = true;
+                *status =
+                    format!("Detail- selesai: sekarang {total_vertices} vertex.");
+            }
+            Err(e) => *status = e,
+        }
+    }
+    if ui.button("Duplikat").clicked() {
+        // Snapshot dulu (seperti Subdivide): push history hanya
+        // bila berhasil, agar kegagalan tidak meninggalkan undo kosong.
+        let before = scene.clone();
+        if scene.duplicate_active() {
+            history.push(&before);
+            changed = true; // rebuild buffer + autosave draft
+            *status = "Objek aktif diduplikat.".into();
+        } else {
+            *status = "Duplikat gagal: tidak ada objek aktif.".into();
+        }
+    }
+    for (label, axis) in [
+        ("Mirror X", Axis::X),
+        ("Mirror Y", Axis::Y),
+        ("Mirror Z", Axis::Z),
+    ] {
+        if ui.button(label).clicked() {
+            let before = scene.clone();
+            if scene.mirror_active(axis) {
+                history.push(&before);
+                changed = true;
+                *status = format!("{label}: objek cermin baru dibuat.");
+            } else {
+                *status = format!("{label} gagal: tidak ada objek aktif.");
+            }
+        }
+    }
+    if ui.button("Remesh").clicked() {
+        let before = scene.clone();
+        match scene.remesh_active() {
+            Ok(total_vertices) => {
+                history.push(&before);
+                changed = true;
+                *status = format!(
+                    "Remesh selesai: sekarang {total_vertices} vertex."
+                );
+            }
+            Err(e) => *status = e,
+        }
+    }
+    if ui.button("Gabung").clicked() {
+        let before = scene.clone();
+        if scene.join_all() {
+            history.push(&before);
+            changed = true;
+            *status = "Semua objek digabung jadi satu.".into();
+        } else {
+            *status = "Gabung butuh minimal dua objek.".into();
+        }
+    }
+});
+// Daftar objek: tap nama untuk menjadikannya aktif.
+ui.horizontal_wrapped(|ui| {
+    ui.label("Objek:");
+    for i in 0..scene.objects.len() {
+        let name = scene.objects[i].name.clone();
+        if ui.selectable_label(i == scene.active, name).clicked() && i != scene.active {
+            scene.active = i;
+            changed = true;
+        }
+    }
+});
+// Tampilan material viewport (matcap sederhana).
+ui.horizontal_wrapped(|ui| {
+    ui.label("Tampilan:");
+    ui.selectable_value(material, MaterialView::Clay, "Tanah Liat");
+    ui.selectable_value(material, MaterialView::Skin, "Kulit");
+    ui.selectable_value(material, MaterialView::Metal, "Logam");
+});
+// Warna material objek aktif: preset sekali tap. Di mode Paint,
+// preset/picker memilih warna cat, bukan warna material.
+ui.horizontal_wrapped(|ui| {
+    ui.label("Warna:");
+    for (name, rgb) in taliat3d_core::COLOR_PRESETS {
+        let fill = egui::Color32::from_rgb(
+            (rgb[0] * 255.0) as u8,
+            (rgb[1] * 255.0) as u8,
+            (rgb[2] * 255.0) as u8,
+        );
+        let selected = if *mode == Mode::Paint {
+            *paint_color == rgb
+        } else {
+            scene.objects[scene.active].color == rgb
+        };
+        // Swatch 36x36 tanpa teks: 6 preset + picker muat satu
+        // baris di 360dp (nama tetap ada sebagai tooltip).
+        let button = egui::Button::new("").fill(fill).min_size(egui::vec2(36.0, 36.0));
+        let button = if selected {
+            button.stroke(egui::Stroke::new(2.0_f32, egui::Color32::WHITE))
+        } else {
+            button
+        };
+        if ui.add(button).on_hover_text(name).clicked() && !selected {
+            if *mode == Mode::Paint {
+                *paint_color = rgb;
+            } else {
+                history.push(scene);
+                scene.active_mut().color = rgb;
+                changed = true;
+            }
+        }
+    }
+    // Warna bebas: picker egui. Tanpa push history (berubah tiap
+    // frame saat menyeret); cukup rebuild + autosave ter-throttle.
+    ui.label("Bebas:");
+    let rgb = if *mode == Mode::Paint {
+        *paint_color
+    } else {
+        scene.objects[scene.active].color
+    };
+    let mut color = egui::Color32::from_rgb(
+        (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+    );
+    if egui::color_picker::color_edit_button_srgba(
+        ui,
+        &mut color,
+        egui::color_picker::Alpha::Opaque,
+    )
+    .changed()
+    {
+        let picked = [
+            color.r() as f32 / 255.0,
+            color.g() as f32 / 255.0,
+            color.b() as f32 / 255.0,
+        ];
+        if *mode == Mode::Paint {
+            *paint_color = picked;
+        } else {
+            scene.active_mut().color = picked;
+            changed = true;
+        }
+    }
+});
+
+match mode {
+    Mode::Sculpt => {
+        // Grid brush 3 kolom: tidak ada lagi brush turun baris
+        // sendirian di lebar ~360dp.
+        let brushes = [
+            (Brush::Draw, "Draw"),
+            (Brush::Smooth, "Smooth"),
+            (Brush::Grab, "Grab"),
+            (Brush::Inflate, "Inflate"),
+            (Brush::Flatten, "Flatten"),
+            (Brush::Crease, "Crease"),
+            (Brush::Pinch, "Pinch"),
+            (Brush::Clay, "Clay"),
+            (Brush::SnakeHook, "Snake Hook"),
+        ];
+        let cell = (ui.available_width() - 12.0) / 3.0;
+        for row in brushes.chunks(3) {
+            ui.horizontal(|ui| {
+                for (value, label) in row {
+                    if ui
+                        .add_sized(
+                            [cell, 36.0],
+                            egui::Button::new(*label)
+                                .selected(*brush == *value),
+                        )
+                        .clicked()
+                    {
+                        *brush = *value;
+                    }
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(symmetry_x, "Symmetry X");
+            if ui.checkbox(mask_mode, "Mask").changed() {
+                *status = if *mask_mode {
+                    "Mode Mask: usap untuk melindungi area dari brush."
+                        .into()
+                } else {
+                    "Mode Mask mati.".into()
+                };
+            }
+            if ui.button("Hapus Mask").clicked() {
+                let before = scene.clone();
+                if scene.active_mut().mesh.clear_mask() {
+                    history.push(&before);
+                    changed = true;
+                    *status = "Mask objek aktif dihapus.".into();
+                } else {
+                    *status = "Objek aktif tidak punya mask.".into();
+                }
+            }
+        });
+        slider_row(ui, "Ukuran brush", brush_radius, 0.05..=1.2);
+        slider_row(ui, "Kekuatan", brush_strength, 0.02..=1.0);
+    }
+    Mode::Paint => {
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(symmetry_x, "Symmetry X");
+            ui.label("usap permukaan untuk mewarnai; warna dari baris Warna");
+        });
+        slider_row(ui, "Ukuran brush", brush_radius, 0.05..=1.2);
+        slider_row(ui, "Kekuatan cat", brush_strength, 0.02..=1.0);
+    }
+    Mode::Object => {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Gizmo:");
+            ui.selectable_value(gizmo_mode, GizmoMode::Move, "Geser");
+            ui.selectable_value(gizmo_mode, GizmoMode::Rotate, "Putar");
+            ui.selectable_value(gizmo_mode, GizmoMode::Scale, "Skala");
+            ui.label("seret panah sumbu di viewport");
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Tegakkan (Putar X -90°)")
+                .on_hover_text(
+                    "Untuk model impor Z-up yang masuk rebahan (mis. AssetStudio)",
+                )
+                .clicked()
+            {
+                history.push(scene);
+                let obj = scene.active_mut();
+                obj.rotation[0] = upright_rotation_x(obj.rotation[0]);
+                changed = true;
+                *status =
+                    "Objek ditegakkan (rotasi X -90°). Undo bila arahnya salah.".into();
+            }
+            ui.label("satu jari orbit · dua jari pan/zoom · tap = pilih objek");
+        });
+        // Salin nilai dulu: history.push harus sebelum scene berubah.
+        let obj = &scene.objects[scene.active];
+        let (mut pos, mut rot_deg, mut scale) = (
+            obj.position,
+            [
+                obj.rotation[0].to_degrees(),
+                obj.rotation[1].to_degrees(),
+                obj.rotation[2].to_degrees(),
+            ],
+            obj.scale,
+        );
+        let mut drag_started = false;
+        let mut edited = false;
+        // Satu slider per baris (Geser X, Geser Y, ...): tiga
+        // slider sebaris tidak muat di layar portrait sempit.
+        for (label, values, range) in [
+            ("Geser", &mut pos, -3.0..=3.0),
+            ("Putar°", &mut rot_deg, -180.0..=180.0),
+            ("Skala", &mut scale, 0.1..=3.0),
+        ] {
+            for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                let r = slider_row(
+                    ui,
+                    &format!("{label} {axis}"),
+                    &mut values[i],
+                    range.clone(),
+                );
+                drag_started |= r.drag_started();
+                edited |= r.changed();
+            }
+        }
+        if drag_started {
+            history.push(scene);
+        }
+        if edited {
+            let obj = scene.active_mut();
+            obj.position = pos;
+            obj.rotation = [
+                rot_deg[0].to_radians(),
+                rot_deg[1].to_radians(),
+                rot_deg[2].to_radians(),
+            ];
+            obj.scale = scale;
+            changed = true;
+        }
+    }
+    Mode::Pose => {
+        // Rigging sederhana: daftar tulang + slider rotasi
+        // tulang aktif. Tanpa rig, tawarkan Rig Otomatis.
+        if scene.rig.is_none() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Belum ada rig.");
+                if ui.button("Rig Otomatis").clicked() {
+                    let before = scene.clone();
+                    if scene.rig_active_auto() {
+                        history.push(&before);
+                        *active_bone = 0;
+                        changed = true;
+                        *status =
+                            "Rig Otomatis dibuat untuk objek aktif. Pilih tulang, putar slidernya.".into();
+                    } else {
+                        *status = "Rig Otomatis gagal: objek aktif kosong.".into();
+                    }
+                }
+            });
+        } else {
+            let bone_count = scene.rig.as_ref().unwrap().bones.len();
+            if *active_bone >= bone_count {
+                *active_bone = 0;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Tulang:");
+                for i in 0..bone_count {
+                    let name = scene.rig.as_ref().unwrap().bones[i].name.clone();
+                    if ui.selectable_label(i == *active_bone, name).clicked() {
+                        *active_bone = i;
+                    }
+                }
+            });
+            let bone = *active_bone;
+            let mut rot_deg = {
+                let r = scene.rig.as_ref().unwrap().bones[bone].pose_rotation;
+                [r[0].to_degrees(), r[1].to_degrees(), r[2].to_degrees()]
+            };
+            let mut drag_started = false;
+            let mut edited = false;
+            for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                let r = slider_row(
+                    ui,
+                    &format!("Putar° {axis}"),
+                    &mut rot_deg[i],
+                    -180.0..=180.0,
+                );
+                drag_started |= r.drag_started();
+                edited |= r.changed();
+            }
+            if drag_started {
+                history.push(scene);
+            }
+            if edited {
+                let rotation = [
+                    rot_deg[0].to_radians(),
+                    rot_deg[1].to_radians(),
+                    rot_deg[2].to_radians(),
+                ];
+                if scene.set_bone_pose(bone, rotation) {
+                    changed = true;
+                } else {
+                    *status =
+                        "Pose gagal: rig tidak konsisten, buat Rig Otomatis lagi.".into();
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Reset Pose").clicked() {
+                    let before = scene.clone();
+                    if scene.reset_pose() {
+                        history.push(&before);
+                        changed = true;
+                        *status = "Pose di-reset ke bind.".into();
+                    }
+                }
+                if ui.button("Rig Otomatis").clicked() {
+                    let before = scene.clone();
+                    if scene.rig_active_auto() {
+                        history.push(&before);
+                        *active_bone = 0;
+                        changed = true;
+                        *status =
+                            "Rig Otomatis dibuat ulang untuk objek aktif.".into();
+                    } else {
+                        *status = "Rig Otomatis gagal: objek aktif kosong.".into();
+                    }
+                }
+                ui.label("satu jari orbit; garis kuning = tulang");
+            });
+            // Timeline animasi keyframe: slider frame, rekam/
+            // hapus keyframe pose saat ini, play 24 fps, loop,
+            // preset Jalan di tempat.
+            let duration = scene
+                .animation
+                .as_ref()
+                .map(|a| a.duration_frames)
+                .unwrap_or(60) as f32;
+            if *anim_frame > duration {
+                *anim_frame = duration;
+            }
+            {
+                let r = slider_row(ui, "Animasi frame", anim_frame, 0.0..=duration);
+                if r.changed() {
+                    // Frame selalu bilangan bulat (pengganti step_by).
+                    *anim_frame = anim_frame.round();
+                    *anim_playing = false;
+                    if scene.animation.is_some()
+                        && scene.apply_animation(*anim_frame)
+                    {
+                        changed = true;
+                    }
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Rekam Keyframe").clicked() {
+                    let before = scene.clone();
+                    if scene.record_keyframe(anim_frame.round() as u32) {
+                        history.push(&before);
+                        changed = true;
+                        *status = format!(
+                            "Keyframe direkam di frame {}.",
+                            anim_frame.round() as u32
+                        );
+                    } else {
+                        *status = "Rekam gagal: belum ada rig.".into();
+                    }
+                }
+                if ui.button("Hapus Keyframe").clicked() {
+                    let before = scene.clone();
+                    if scene.delete_keyframe(anim_frame.round() as u32) {
+                        history.push(&before);
+                        changed = true;
+                        *status = format!(
+                            "Keyframe frame {} dihapus.",
+                            anim_frame.round() as u32
+                        );
+                    } else {
+                        *status = "Tidak ada keyframe di frame ini.".into();
+                    }
+                }
+                let play_label = if *anim_playing { "Pause" } else { "Play" };
+                if ui.button(play_label).clicked() {
+                    if scene.animation.is_some() {
+                        *anim_playing = !*anim_playing;
+                        *status = if *anim_playing {
+                            "Animasi diputar 24 fps.".into()
+                        } else {
+                            "Animasi dijeda.".into()
+                        };
+                    } else {
+                        *status =
+                            "Belum ada animasi: rekam keyframe atau preset Jalan dulu."
+                                .into();
+                    }
+                }
+                let mut looping = scene
+                    .animation
+                    .as_ref()
+                    .map(|a| a.looping)
+                    .unwrap_or(true);
+                if ui
+                    .add_enabled(
+                        scene.animation.is_some(),
+                        egui::Checkbox::new(&mut looping, "Loop"),
+                    )
+                    .changed()
+                {
+                    if let Some(animation) = &mut scene.animation {
+                        animation.looping = looping;
+                    }
+                    changed = true;
+                }
+                if ui.button("Preset Jalan").clicked() {
+                    let before = scene.clone();
+                    if scene.preset_walk() {
+                        history.push(&before);
+                        *anim_frame = 0.0;
+                        *anim_playing = true;
+                        changed = true;
+                        *status =
+                            "Preset Jalan di tempat: 48 frame looping, langsung diputar."
+                                .into();
+                    } else {
+                        *status =
+                            "Preset Jalan gagal: perlu rig karakter/Rig Otomatis."
+                                .into();
+                    }
+                }
+            });
+            if let Some(animation) = &scene.animation {
+                let frames: Vec<String> = animation
+                    .keyframe_frames()
+                    .iter()
+                    .map(|f| f.to_string())
+                    .collect();
+                ui.label(format!(
+                    "Keyframe: {} (durasi {} frame)",
+                    if frames.is_empty() {
+                        "-".into()
+                    } else {
+                        frames.join(", ")
+                    },
+                    animation.duration_frames
+                ));
+            }
+        }
+    }
+    Mode::Render => {
+        // Render ringan + compositing: preset, latar, cahaya
+        // 3 titik, bayangan blob, grading. Grid disembunyikan
+        // di mode ini; satu jari orbit untuk membingkai hasil.
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Preset:");
+            if ui.button("Studio").clicked() {
+                *render = RenderSettings::studio();
+            }
+            if ui.button("Outdoor").clicked() {
+                *render = RenderSettings::outdoor();
+            }
+            if ui.button("Malam").clicked() {
+                *render = RenderSettings::night();
+            }
+            if ui.button("Ekspor PNG").clicked() {
+                *export_png = true;
+                *status = "Merender PNG…".into();
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Latar:");
+            ui.selectable_value(&mut render.background, RenderBackground::Dark, "Gelap");
+            ui.selectable_value(&mut render.background, RenderBackground::Light, "Terang");
+            ui.selectable_value(
+                &mut render.background,
+                RenderBackground::Gradient,
+                "Gradien",
+            );
+            ui.label("satu jari orbit; hasil tanpa grid/panel");
+        });
+        slider_row(ui, "Cahaya key", &mut render.key, 0.0..=2.0);
+        slider_row(ui, "Cahaya fill", &mut render.fill, 0.0..=1.5);
+        slider_row(ui, "Cahaya rim", &mut render.rim, 0.0..=2.0);
+        slider_row(ui, "Bayangan lantai", &mut render.shadow, 0.0..=1.0);
+        slider_row(ui, "Exposure", &mut render.exposure, 0.3..=2.0);
+        slider_row(ui, "Kontras", &mut render.contrast, 0.5..=1.8);
+        slider_row(ui, "Saturasi", &mut render.saturation, 0.0..=2.0);
+        slider_row(ui, "Vignette", &mut render.vignette, 0.0..=1.0);
+    }
+}
+    changed
+}
+
 fn ui(
     ctx: &egui::Context,
     scene: &mut Scene,
@@ -1725,11 +2559,19 @@ fn ui(
     status: &mut String,
     panel_bottom_open: &mut bool,
     file_open: &mut bool,
+    yaw: &mut f32,
+    pitch: &mut f32,
+    distance: &mut f32,
+    target: &mut Vec3,
 ) -> (bool, egui::Rect) {
     let mut changed = false;
-    // v1.1/v1.2: tombol lebih kecil tapi target sentuh tetap >= 36dp,
-    // font ringkas, panel dibatasi anggaran tinggi (panel_layout).
-    let layout = panel_layout(ctx.screen_rect().height(), *panel_bottom_open);
+    // v1.4 ala Blender: layout mengikuti orientasi sistem.
+    // Landscape = toolbar kiri + Properties kanan; portrait = panel
+    // bawah seperti v1.2/v1.3. panel_bottom_open dipakai bersama
+    // sebagai "Properties terbuka" di kedua orientasi.
+    let screen = ctx.screen_rect();
+    let layout = ui_layout(screen.width(), screen.height(), *panel_bottom_open);
+    let landscape = layout.orientation == Orientation::Landscape;
     ctx.style_mut(|style| {
         style.spacing.interact_size = egui::vec2(36.0, 36.0);
         style.spacing.button_padding = egui::vec2(6.0, 4.0);
@@ -1746,55 +2588,125 @@ fn ui(
             egui::TextStyle::Small,
             egui::FontId::proportional(11.0),
         );
+        // Tema gelap ala Blender: panel abu gelap, aksen oranye untuk
+        // elemen aktif/terpilih.
+        let v = &mut style.visuals;
+        v.dark_mode = true;
+        v.panel_fill = egui::Color32::from_rgb(35, 35, 35);
+        v.window_fill = egui::Color32::from_rgb(40, 40, 40);
+        v.extreme_bg_color = egui::Color32::from_rgb(26, 26, 26);
+        v.selection.bg_fill = egui::Color32::from_rgb(232, 119, 34);
+        v.selection.stroke.color = egui::Color32::WHITE;
+        v.widgets.active.bg_fill = egui::Color32::from_rgb(232, 119, 34);
+        v.widgets.hovered.bg_fill = egui::Color32::from_rgb(80, 80, 80);
+        v.widgets.inactive.bg_fill = egui::Color32::from_rgb(56, 56, 56);
     });
+    // Header atas ala Blender: File + mode (portrait) / File +
+    // transform + pandangan cepat (landscape, mode di toolbar kiri).
     egui::TopBottomPanel::top("atas")
         .resizable(false)
-        .max_height(layout.top_max)
+        .max_height(layout.header_max)
         .show(ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("atas-scroll")
-                .max_height(layout.top_max)
+            // Inset aman status bar Android (~28dp) hanya di portrait;
+            // di landscape status bar biasanya di sisi, header tipis.
+            if !landscape {
+                ui.add_space(28.0);
+            }
+            egui::ScrollArea::horizontal()
+                .id_salt("header-scroll")
                 .show(ui, |ui| {
-                    // Inset aman status bar Android (~28dp).
-                    ui.add_space(28.0);
-                    // Mode dalam satu baris gulir horizontal: tidak lagi
-                    // membungkus jadi beberapa baris memenuhi layar.
-                    egui::ScrollArea::horizontal()
-                        .id_salt("mode-scroll")
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.selectable_value(mode, Mode::Object, "Objek");
-                                ui.selectable_value(mode, Mode::Sculpt, "Sculpt");
-                                ui.selectable_value(mode, Mode::Paint, "Paint");
-                                ui.selectable_value(mode, Mode::Pose, "Pose/Animasi");
-                                ui.selectable_value(mode, Mode::Render, "Render");
-                                ui.separator();
-                                if ui
-                                    .selectable_label(*file_open, "File")
-                                    .on_hover_text("Ekspor, impor, slot proyek")
-                                    .clicked()
-                                {
-                                    *file_open = !*file_open;
-                                }
-                                if ui.button("Undo").clicked() {
-                                    if history.undo(scene) {
-                                        changed = true;
-                                        *status = "Undo.".into();
-                                    } else {
-                                        *status = "Tidak ada yang bisa di-undo.".into();
-                                    }
-                                }
-                            });
-                        });
-                    // Status kecil satu baris terpotong.
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(&*status).small(),
-                        )
-                        .truncate(),
-                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(*file_open, "File")
+                            .on_hover_text("Ekspor, impor, slot proyek")
+                            .clicked()
+                        {
+                            *file_open = !*file_open;
+                        }
+                        if !landscape {
+                            ui.separator();
+                            ui.selectable_value(mode, Mode::Object, "Objek");
+                            ui.selectable_value(mode, Mode::Sculpt, "Sculpt");
+                            ui.selectable_value(mode, Mode::Paint, "Paint");
+                            ui.selectable_value(mode, Mode::Pose, "Pose/Animasi");
+                            ui.selectable_value(mode, Mode::Render, "Render");
+                        }
+                        ui.separator();
+                        // Mode transform ala Blender (G/R/S): tombol
+                        // jelas di header, slider presisi tetap di
+                        // Properties.
+                        ui.selectable_value(gizmo_mode, GizmoMode::Move, "Geser");
+                        ui.selectable_value(gizmo_mode, GizmoMode::Rotate, "Putar");
+                        ui.selectable_value(gizmo_mode, GizmoMode::Scale, "Skala");
+                        ui.separator();
+                        // Pandangan cepat ala numpad Blender.
+                        for (preset, label) in [
+                            (ViewPreset::Front, "Depan"),
+                            (ViewPreset::Side, "Samping"),
+                            (ViewPreset::Top, "Atas"),
+                            (ViewPreset::Perspective, "Persp"),
+                        ] {
+                            if ui.button(label).clicked() {
+                                let (y, p, d, t) = view_preset(preset);
+                                *yaw = y;
+                                *pitch = p;
+                                *distance = d;
+                                *target = t;
+                                *status = format!("Pandangan {label}.");
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Undo").clicked() {
+                            if history.undo(scene) {
+                                changed = true;
+                                *status = "Undo.".into();
+                            } else {
+                                *status = "Tidak ada yang bisa di-undo.".into();
+                            }
+                        }
+                    });
                 });
+            if !landscape {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&*status).small()).truncate(),
+                );
+            }
         });
+    // Toolbar vertikal kiri (landscape): mode sebagai tombol
+    // ikon+label pendek ala toolbar Blender.
+    if landscape {
+        egui::SidePanel::left("toolbar")
+            .resizable(false)
+            .exact_width(layout.toolbar_width)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("toolbar-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // Label teks saja: glyph emoji berisiko
+                        // tofu di font bawaan egui.
+                        for (value, label) in [
+                            (Mode::Object, "Objek"),
+                            (Mode::Sculpt, "Sculpt"),
+                            (Mode::Paint, "Paint"),
+                            (Mode::Pose, "Pose"),
+                            (Mode::Render, "Render"),
+                        ] {
+                            let text = label.to_string();
+                            if ui
+                                .add_sized(
+                                    [layout.toolbar_width - 12.0, 52.0],
+                                    egui::Button::new(text).selected(*mode == value),
+                                )
+                                .clicked()
+                            {
+                                *mode = value;
+                            }
+                        }
+                    });
+            });
+    }
+
 
     // Menu File sebagai overlay melayang (v1.2): selalu terlihat utuh
     // saat dibuka, tombol besar >= 44dp, tidak tertutup panel mana pun.
@@ -1970,639 +2882,147 @@ fn ui(
             });
     }
 
-    egui::TopBottomPanel::bottom("bawah")
-        .resizable(false)
-        .max_height(layout.bottom_max)
-        .show(ctx, |ui| {
-            // Header lipat selalu tampil; isi panel di bawahnya bisa
-            // disembunyikan dan digulir internal (maks 45% layar).
-            ui.horizontal(|ui| {
-                let label = if *panel_bottom_open {
-                    "Sembunyi"
-                } else {
-                    "Tampil"
-                };
-                if ui.button(label).clicked() {
-                    *panel_bottom_open = !*panel_bottom_open;
+    if landscape {
+        // Properties kanan yang bisa dilipat (ala Blender).
+        egui::SidePanel::right("properties")
+            .resizable(false)
+            .exact_width(layout.properties_width)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let label = if *panel_bottom_open { "»" } else { "«" };
+                    if ui
+                        .add_sized([36.0, 36.0], egui::Button::new(label))
+                        .on_hover_text("Lipat/buka Properties")
+                        .clicked()
+                    {
+                        *panel_bottom_open = !*panel_bottom_open;
+                    }
+                    if *panel_bottom_open {
+                        ui.heading("Properties");
+                    }
+                });
+                if *panel_bottom_open {
+                    egui::ScrollArea::vertical()
+                        .id_salt("properties-scroll")
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                        )
+                        .show(ui, |ui| {
+                            ui.set_max_width(ui.available_width());
+                            changed |= properties_content(
+                                ui,
+                                scene,
+                                history,
+                                mode,
+                                brush,
+                                brush_radius,
+                                brush_strength,
+                                symmetry_x,
+                                mask_mode,
+                                paint_color,
+                                material,
+                                render,
+                                export_png,
+                                gizmo_mode,
+                                active_bone,
+                                anim_frame,
+                                anim_playing,
+                                status,
+                            );
+                            ui.add_space(16.0);
+                        });
                 }
+            });
+        // Status bar bawah tipis ala Blender.
+        egui::TopBottomPanel::bottom("statusbar")
+            .resizable(false)
+            .exact_height(layout.bottom_max)
+            .show(ctx, |ui| {
                 let active_vertices = scene.objects[scene.active].mesh.vertices.len();
                 let total_vertices: usize =
                     scene.objects.iter().map(|o| o.mesh.vertices.len()).sum();
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!(
-                            "{} · Vertex: {active_vertices} (total {total_vertices})",
-                            scene.objects[scene.active].name
-                        ))
-                        .small(),
-                    )
-                    .truncate(),
-                );
-            });
-            if *panel_bottom_open {
-                egui::ScrollArea::vertical()
-                    .id_salt("bawah-scroll")
-                    .max_height(layout.bottom_scroll_max)
-                    // Tanpa auto_shrink: lebar isi = lebar panel,
-                    // bukan lebar baris terlebar (yang dulu membuat
-                    // isi lebih lebar dari layar dan terpotong kanan),
-                    // dan tinggi area scroll tetap sehingga isi yang
-                    // lebih panjang benar-benar bisa digulir.
-                    .auto_shrink([false, false])
-                    .scroll_bar_visibility(
-                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                    )
-                    .show(ui, |ui| {
-                        ui.set_max_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("+ Sphere").clicked() {
-                history.push(scene);
-                scene.add_sphere();
-                changed = true;
-            }
-            if ui.button("+ Cube").clicked() {
-                history.push(scene);
-                scene.add_cube();
-                changed = true;
-            }
-            if ui.button("+ Cyl").clicked() {
-                history.push(scene);
-                scene.add_cylinder();
-                changed = true;
-            }
-            if ui.button("+ Cone").clicked() {
-                history.push(scene);
-                scene.add_cone();
-                changed = true;
-            }
-            if ui.button("+ Plane").clicked() {
-                history.push(scene);
-                scene.add_plane();
-                changed = true;
-            }
-            if ui.button("+ Torus").clicked() {
-                history.push(scene);
-                scene.add_torus();
-                changed = true;
-            }
-            if ui.button("+ Karakter").clicked() {
-                history.push(scene);
-                scene.add_character();
-                // Karakter simetris: Symmetry X langsung menyala.
-                *symmetry_x = true;
-                *anim_playing = false;
-                *anim_frame = 0.0;
-                *mode = Mode::Sculpt;
-                changed = true;
-                *status =
-                    "Template karakter + rig: Kepala aktif, Symmetry X menyala. Sculpt, lalu Pose!".into();
-            }
-        });
-        // Baris aksi objek terpisah dari primitive supaya tidak overflow.
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Ganti").clicked() {
-                scene.cycle_active();
-                changed = true;
-            }
-            if ui.button("Hapus").clicked() {
-                history.push(scene);
-                scene.delete_active();
-                changed = true;
-            }
-            if ui.button("Detail+").clicked() {
-                // History core tidak punya pop: snapshot dulu, push hanya
-                // bila berhasil agar Err tidak meninggalkan undo kosong.
-                let before = scene.clone();
-                match scene.subdivide_active() {
-                    Ok(total_vertices) => {
-                        history.push(&before);
-                        changed = true; // rebuild buffer + autosave draft
-                        *status =
-                            format!("Detail+ selesai: sekarang {total_vertices} vertex.");
-                    }
-                    Err(e) => *status = e,
-                }
-            }
-            if ui.button("Detail-").clicked() {
-                let before = scene.clone();
-                match scene.decimate_active() {
-                    Ok(total_vertices) => {
-                        history.push(&before);
-                        changed = true;
-                        *status =
-                            format!("Detail- selesai: sekarang {total_vertices} vertex.");
-                    }
-                    Err(e) => *status = e,
-                }
-            }
-            if ui.button("Duplikat").clicked() {
-                // Snapshot dulu (seperti Subdivide): push history hanya
-                // bila berhasil, agar kegagalan tidak meninggalkan undo kosong.
-                let before = scene.clone();
-                if scene.duplicate_active() {
-                    history.push(&before);
-                    changed = true; // rebuild buffer + autosave draft
-                    *status = "Objek aktif diduplikat.".into();
-                } else {
-                    *status = "Duplikat gagal: tidak ada objek aktif.".into();
-                }
-            }
-            for (label, axis) in [
-                ("Mirror X", Axis::X),
-                ("Mirror Y", Axis::Y),
-                ("Mirror Z", Axis::Z),
-            ] {
-                if ui.button(label).clicked() {
-                    let before = scene.clone();
-                    if scene.mirror_active(axis) {
-                        history.push(&before);
-                        changed = true;
-                        *status = format!("{label}: objek cermin baru dibuat.");
-                    } else {
-                        *status = format!("{label} gagal: tidak ada objek aktif.");
-                    }
-                }
-            }
-            if ui.button("Remesh").clicked() {
-                let before = scene.clone();
-                match scene.remesh_active() {
-                    Ok(total_vertices) => {
-                        history.push(&before);
-                        changed = true;
-                        *status = format!(
-                            "Remesh selesai: sekarang {total_vertices} vertex."
-                        );
-                    }
-                    Err(e) => *status = e,
-                }
-            }
-            if ui.button("Gabung").clicked() {
-                let before = scene.clone();
-                if scene.join_all() {
-                    history.push(&before);
-                    changed = true;
-                    *status = "Semua objek digabung jadi satu.".into();
-                } else {
-                    *status = "Gabung butuh minimal dua objek.".into();
-                }
-            }
-        });
-        // Daftar objek: tap nama untuk menjadikannya aktif.
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Objek:");
-            for i in 0..scene.objects.len() {
-                let name = scene.objects[i].name.clone();
-                if ui.selectable_label(i == scene.active, name).clicked() && i != scene.active {
-                    scene.active = i;
-                    changed = true;
-                }
-            }
-        });
-        // Tampilan material viewport (matcap sederhana).
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Tampilan:");
-            ui.selectable_value(material, MaterialView::Clay, "Tanah Liat");
-            ui.selectable_value(material, MaterialView::Skin, "Kulit");
-            ui.selectable_value(material, MaterialView::Metal, "Logam");
-        });
-        // Warna material objek aktif: preset sekali tap. Di mode Paint,
-        // preset/picker memilih warna cat, bukan warna material.
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Warna:");
-            for (name, rgb) in taliat3d_core::COLOR_PRESETS {
-                let fill = egui::Color32::from_rgb(
-                    (rgb[0] * 255.0) as u8,
-                    (rgb[1] * 255.0) as u8,
-                    (rgb[2] * 255.0) as u8,
-                );
-                let selected = if *mode == Mode::Paint {
-                    *paint_color == rgb
-                } else {
-                    scene.objects[scene.active].color == rgb
-                };
-                // Swatch 36x36 tanpa teks: 6 preset + picker muat satu
-                // baris di 360dp (nama tetap ada sebagai tooltip).
-                let button = egui::Button::new("").fill(fill).min_size(egui::vec2(36.0, 36.0));
-                let button = if selected {
-                    button.stroke(egui::Stroke::new(2.0_f32, egui::Color32::WHITE))
-                } else {
-                    button
-                };
-                if ui.add(button).on_hover_text(name).clicked() && !selected {
-                    if *mode == Mode::Paint {
-                        *paint_color = rgb;
-                    } else {
-                        history.push(scene);
-                        scene.active_mut().color = rgb;
-                        changed = true;
-                    }
-                }
-            }
-            // Warna bebas: picker egui. Tanpa push history (berubah tiap
-            // frame saat menyeret); cukup rebuild + autosave ter-throttle.
-            ui.label("Bebas:");
-            let rgb = if *mode == Mode::Paint {
-                *paint_color
-            } else {
-                scene.objects[scene.active].color
-            };
-            let mut color = egui::Color32::from_rgb(
-                (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-                (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-                (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-            );
-            if egui::color_picker::color_edit_button_srgba(
-                ui,
-                &mut color,
-                egui::color_picker::Alpha::Opaque,
-            )
-            .changed()
-            {
-                let picked = [
-                    color.r() as f32 / 255.0,
-                    color.g() as f32 / 255.0,
-                    color.b() as f32 / 255.0,
-                ];
-                if *mode == Mode::Paint {
-                    *paint_color = picked;
-                } else {
-                    scene.active_mut().color = picked;
-                    changed = true;
-                }
-            }
-        });
-
-        match mode {
-            Mode::Sculpt => {
-                // Grid brush 3 kolom: tidak ada lagi brush turun baris
-                // sendirian di lebar ~360dp.
-                let brushes = [
-                    (Brush::Draw, "Draw"),
-                    (Brush::Smooth, "Smooth"),
-                    (Brush::Grab, "Grab"),
-                    (Brush::Inflate, "Inflate"),
-                    (Brush::Flatten, "Flatten"),
-                    (Brush::Crease, "Crease"),
-                    (Brush::Pinch, "Pinch"),
-                    (Brush::Clay, "Clay"),
-                    (Brush::SnakeHook, "Snake Hook"),
-                ];
-                let cell = (ui.available_width() - 12.0) / 3.0;
-                for row in brushes.chunks(3) {
-                    ui.horizontal(|ui| {
-                        for (value, label) in row {
-                            if ui
-                                .add_sized(
-                                    [cell, 36.0],
-                                    egui::Button::new(*label)
-                                        .selected(*brush == *value),
-                                )
-                                .clicked()
-                            {
-                                *brush = *value;
-                            }
-                        }
-                    });
-                }
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(symmetry_x, "Symmetry X");
-                    if ui.checkbox(mask_mode, "Mask").changed() {
-                        *status = if *mask_mode {
-                            "Mode Mask: usap untuk melindungi area dari brush."
-                                .into()
-                        } else {
-                            "Mode Mask mati.".into()
-                        };
-                    }
-                    if ui.button("Hapus Mask").clicked() {
-                        let before = scene.clone();
-                        if scene.active_mut().mesh.clear_mask() {
-                            history.push(&before);
-                            changed = true;
-                            *status = "Mask objek aktif dihapus.".into();
-                        } else {
-                            *status = "Objek aktif tidak punya mask.".into();
-                        }
-                    }
-                });
-                slider_row(ui, "Ukuran brush", brush_radius, 0.05..=1.2);
-                slider_row(ui, "Kekuatan", brush_strength, 0.02..=1.0);
-            }
-            Mode::Paint => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(symmetry_x, "Symmetry X");
-                    ui.label("usap permukaan untuk mewarnai; warna dari baris Warna");
-                });
-                slider_row(ui, "Ukuran brush", brush_radius, 0.05..=1.2);
-                slider_row(ui, "Kekuatan cat", brush_strength, 0.02..=1.0);
-            }
-            Mode::Object => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Gizmo:");
-                    ui.selectable_value(gizmo_mode, GizmoMode::Move, "Geser");
-                    ui.selectable_value(gizmo_mode, GizmoMode::Rotate, "Putar");
-                    ui.selectable_value(gizmo_mode, GizmoMode::Scale, "Skala");
-                    ui.label("seret panah sumbu di viewport");
-                });
-                // Salin nilai dulu: history.push harus sebelum scene berubah.
-                let obj = &scene.objects[scene.active];
-                let (mut pos, mut rot_deg, mut scale) = (
-                    obj.position,
-                    [
-                        obj.rotation[0].to_degrees(),
-                        obj.rotation[1].to_degrees(),
-                        obj.rotation[2].to_degrees(),
-                    ],
-                    obj.scale,
-                );
-                let mut drag_started = false;
-                let mut edited = false;
-                // Satu slider per baris (Geser X, Geser Y, ...): tiga
-                // slider sebaris tidak muat di layar portrait sempit.
-                for (label, values, range) in [
-                    ("Geser", &mut pos, -3.0..=3.0),
-                    ("Putar°", &mut rot_deg, -180.0..=180.0),
-                    ("Skala", &mut scale, 0.1..=3.0),
-                ] {
-                    for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
-                        let r = slider_row(
-                            ui,
-                            &format!("{label} {axis}"),
-                            &mut values[i],
-                            range.clone(),
-                        );
-                        drag_started |= r.drag_started();
-                        edited |= r.changed();
-                    }
-                }
-                if drag_started {
-                    history.push(scene);
-                }
-                if edited {
-                    let obj = scene.active_mut();
-                    obj.position = pos;
-                    obj.rotation = [
-                        rot_deg[0].to_radians(),
-                        rot_deg[1].to_radians(),
-                        rot_deg[2].to_radians(),
-                    ];
-                    obj.scale = scale;
-                    changed = true;
-                }
-            }
-            Mode::Pose => {
-                // Rigging sederhana: daftar tulang + slider rotasi
-                // tulang aktif. Tanpa rig, tawarkan Rig Otomatis.
-                if scene.rig.is_none() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Belum ada rig.");
-                        if ui.button("Rig Otomatis").clicked() {
-                            let before = scene.clone();
-                            if scene.rig_active_auto() {
-                                history.push(&before);
-                                *active_bone = 0;
-                                changed = true;
-                                *status =
-                                    "Rig Otomatis dibuat untuk objek aktif. Pilih tulang, putar slidernya.".into();
-                            } else {
-                                *status = "Rig Otomatis gagal: objek aktif kosong.".into();
-                            }
-                        }
-                    });
-                } else {
-                    let bone_count = scene.rig.as_ref().unwrap().bones.len();
-                    if *active_bone >= bone_count {
-                        *active_bone = 0;
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Tulang:");
-                        for i in 0..bone_count {
-                            let name = scene.rig.as_ref().unwrap().bones[i].name.clone();
-                            if ui.selectable_label(i == *active_bone, name).clicked() {
-                                *active_bone = i;
-                            }
-                        }
-                    });
-                    let bone = *active_bone;
-                    let mut rot_deg = {
-                        let r = scene.rig.as_ref().unwrap().bones[bone].pose_rotation;
-                        [r[0].to_degrees(), r[1].to_degrees(), r[2].to_degrees()]
-                    };
-                    let mut drag_started = false;
-                    let mut edited = false;
-                    for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
-                        let r = slider_row(
-                            ui,
-                            &format!("Putar° {axis}"),
-                            &mut rot_deg[i],
-                            -180.0..=180.0,
-                        );
-                        drag_started |= r.drag_started();
-                        edited |= r.changed();
-                    }
-                    if drag_started {
-                        history.push(scene);
-                    }
-                    if edited {
-                        let rotation = [
-                            rot_deg[0].to_radians(),
-                            rot_deg[1].to_radians(),
-                            rot_deg[2].to_radians(),
-                        ];
-                        if scene.set_bone_pose(bone, rotation) {
-                            changed = true;
-                        } else {
-                            *status =
-                                "Pose gagal: rig tidak konsisten, buat Rig Otomatis lagi.".into();
-                        }
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Reset Pose").clicked() {
-                            let before = scene.clone();
-                            if scene.reset_pose() {
-                                history.push(&before);
-                                changed = true;
-                                *status = "Pose di-reset ke bind.".into();
-                            }
-                        }
-                        if ui.button("Rig Otomatis").clicked() {
-                            let before = scene.clone();
-                            if scene.rig_active_auto() {
-                                history.push(&before);
-                                *active_bone = 0;
-                                changed = true;
-                                *status =
-                                    "Rig Otomatis dibuat ulang untuk objek aktif.".into();
-                            } else {
-                                *status = "Rig Otomatis gagal: objek aktif kosong.".into();
-                            }
-                        }
-                        ui.label("satu jari orbit; garis kuning = tulang");
-                    });
-                    // Timeline animasi keyframe: slider frame, rekam/
-                    // hapus keyframe pose saat ini, play 24 fps, loop,
-                    // preset Jalan di tempat.
-                    let duration = scene
-                        .animation
-                        .as_ref()
-                        .map(|a| a.duration_frames)
-                        .unwrap_or(60) as f32;
-                    if *anim_frame > duration {
-                        *anim_frame = duration;
-                    }
-                    {
-                        let r = slider_row(ui, "Animasi frame", anim_frame, 0.0..=duration);
-                        if r.changed() {
-                            // Frame selalu bilangan bulat (pengganti step_by).
-                            *anim_frame = anim_frame.round();
-                            *anim_playing = false;
-                            if scene.animation.is_some()
-                                && scene.apply_animation(*anim_frame)
-                            {
-                                changed = true;
-                            }
-                        }
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Rekam Keyframe").clicked() {
-                            let before = scene.clone();
-                            if scene.record_keyframe(anim_frame.round() as u32) {
-                                history.push(&before);
-                                changed = true;
-                                *status = format!(
-                                    "Keyframe direkam di frame {}.",
-                                    anim_frame.round() as u32
-                                );
-                            } else {
-                                *status = "Rekam gagal: belum ada rig.".into();
-                            }
-                        }
-                        if ui.button("Hapus Keyframe").clicked() {
-                            let before = scene.clone();
-                            if scene.delete_keyframe(anim_frame.round() as u32) {
-                                history.push(&before);
-                                changed = true;
-                                *status = format!(
-                                    "Keyframe frame {} dihapus.",
-                                    anim_frame.round() as u32
-                                );
-                            } else {
-                                *status = "Tidak ada keyframe di frame ini.".into();
-                            }
-                        }
-                        let play_label = if *anim_playing { "Pause" } else { "Play" };
-                        if ui.button(play_label).clicked() {
-                            if scene.animation.is_some() {
-                                *anim_playing = !*anim_playing;
-                                *status = if *anim_playing {
-                                    "Animasi diputar 24 fps.".into()
-                                } else {
-                                    "Animasi dijeda.".into()
-                                };
-                            } else {
-                                *status =
-                                    "Belum ada animasi: rekam keyframe atau preset Jalan dulu."
-                                        .into();
-                            }
-                        }
-                        let mut looping = scene
-                            .animation
-                            .as_ref()
-                            .map(|a| a.looping)
-                            .unwrap_or(true);
-                        if ui
-                            .add_enabled(
-                                scene.animation.is_some(),
-                                egui::Checkbox::new(&mut looping, "Loop"),
-                            )
-                            .changed()
-                        {
-                            if let Some(animation) = &mut scene.animation {
-                                animation.looping = looping;
-                            }
-                            changed = true;
-                        }
-                        if ui.button("Preset Jalan").clicked() {
-                            let before = scene.clone();
-                            if scene.preset_walk() {
-                                history.push(&before);
-                                *anim_frame = 0.0;
-                                *anim_playing = true;
-                                changed = true;
-                                *status =
-                                    "Preset Jalan di tempat: 48 frame looping, langsung diputar."
-                                        .into();
-                            } else {
-                                *status =
-                                    "Preset Jalan gagal: perlu rig karakter/Rig Otomatis."
-                                        .into();
-                            }
-                        }
-                    });
-                    if let Some(animation) = &scene.animation {
-                        let frames: Vec<String> = animation
-                            .keyframe_frames()
-                            .iter()
-                            .map(|f| f.to_string())
-                            .collect();
-                        ui.label(format!(
-                            "Keyframe: {} (durasi {} frame)",
-                            if frames.is_empty() {
-                                "-".into()
-                            } else {
-                                frames.join(", ")
-                            },
-                            animation.duration_frames
-                        ));
-                    }
-                }
-            }
-            Mode::Render => {
-                // Render ringan + compositing: preset, latar, cahaya
-                // 3 titik, bayangan blob, grading. Grid disembunyikan
-                // di mode ini; satu jari orbit untuk membingkai hasil.
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Preset:");
-                    if ui.button("Studio").clicked() {
-                        *render = RenderSettings::studio();
-                    }
-                    if ui.button("Outdoor").clicked() {
-                        *render = RenderSettings::outdoor();
-                    }
-                    if ui.button("Malam").clicked() {
-                        *render = RenderSettings::night();
-                    }
-                    if ui.button("Ekspor PNG").clicked() {
-                        *export_png = true;
-                        *status = "Merender PNG…".into();
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Latar:");
-                    ui.selectable_value(&mut render.background, RenderBackground::Dark, "Gelap");
-                    ui.selectable_value(&mut render.background, RenderBackground::Light, "Terang");
-                    ui.selectable_value(
-                        &mut render.background,
-                        RenderBackground::Gradient,
-                        "Gradien",
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "{} · Vertex: {active_vertices} (total {total_vertices}) · {}",
+                                scene.objects[scene.active].name, status
+                            ))
+                            .small(),
+                        )
+                        .truncate(),
                     );
-                    ui.label("satu jari orbit; hasil tanpa grid/panel");
                 });
-                slider_row(ui, "Cahaya key", &mut render.key, 0.0..=2.0);
-                slider_row(ui, "Cahaya fill", &mut render.fill, 0.0..=1.5);
-                slider_row(ui, "Cahaya rim", &mut render.rim, 0.0..=2.0);
-                slider_row(ui, "Bayangan lantai", &mut render.shadow, 0.0..=1.0);
-                slider_row(ui, "Exposure", &mut render.exposure, 0.3..=2.0);
-                slider_row(ui, "Kontras", &mut render.contrast, 0.5..=1.8);
-                slider_row(ui, "Saturasi", &mut render.saturation, 0.0..=2.0);
-                slider_row(ui, "Vignette", &mut render.vignette, 0.0..=1.0);
-            }
-        }
-        // Inset aman gesture bar Android di bawah panel.
-        ui.add_space(16.0);
-                    });
-            }
-        });
+            });
+    } else {
+        egui::TopBottomPanel::bottom("bawah")
+            .resizable(false)
+            .max_height(layout.bottom_max)
+            .show(ctx, |ui| {
+                // Header lipat selalu tampil; isi panel di bawahnya
+                // bisa disembunyikan dan digulir internal (maks 45%).
+                ui.horizontal(|ui| {
+                    let label = if *panel_bottom_open {
+                        "Sembunyi"
+                    } else {
+                        "Tampil"
+                    };
+                    if ui.button(label).clicked() {
+                        *panel_bottom_open = !*panel_bottom_open;
+                    }
+                    let active_vertices =
+                        scene.objects[scene.active].mesh.vertices.len();
+                    let total_vertices: usize =
+                        scene.objects.iter().map(|o| o.mesh.vertices.len()).sum();
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "{} · Vertex: {active_vertices} (total {total_vertices})",
+                                scene.objects[scene.active].name
+                            ))
+                            .small(),
+                        )
+                        .truncate(),
+                    );
+                });
+                if *panel_bottom_open {
+                    egui::ScrollArea::vertical()
+                        .id_salt("bawah-scroll")
+                        .max_height(layout.bottom_scroll_max)
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                        )
+                        .show(ui, |ui| {
+                            ui.set_max_width(ui.available_width());
+                            changed |= properties_content(
+                                ui,
+                                scene,
+                                history,
+                                mode,
+                                brush,
+                                brush_radius,
+                                brush_strength,
+                                symmetry_x,
+                                mask_mode,
+                                paint_color,
+                                material,
+                                render,
+                                export_png,
+                                gizmo_mode,
+                                active_bone,
+                                anim_frame,
+                                anim_playing,
+                                status,
+                            );
+                            // Inset aman gesture bar Android.
+                            ui.add_space(16.0);
+                        });
+                }
+            });
+    }
+
     // Area tersisa di antara panel = viewport; gizmo/tulang di-clip ke sini.
     let viewport = ctx.available_rect();
     if let Some(segments) = gizmo.filter(|segments| {
@@ -2755,6 +3175,7 @@ impl App {
             yaw,
             pitch,
             distance,
+            target,
             autosave_pending,
             last_autosave,
             ..
@@ -2765,7 +3186,7 @@ impl App {
             *dirty = false;
         }
 
-        let vp = view_projection(*yaw, *pitch, *distance, gfx.config.width, gfx.config.height);
+        let vp = view_projection(*yaw, *pitch, *distance, *target, gfx.config.width, gfx.config.height);
         let gizmo = if *mode == Mode::Object {
             gizmo_segments(
                 vp,
@@ -2845,7 +3266,7 @@ impl App {
                         scene.add_imported(obj);
                         *dirty = true;
                         *autosave_pending = true;
-                        *status = format!("OBJ {file_name} diimpor sebagai {name}");
+                        *status = format!("OBJ {file_name} diimpor sebagai {name}. Bila rebahan: mode Objek > Tegakkan.");
                     }
                     Err(e) => *status = format!("File {file_name} rusak: {e}"),
                 }
@@ -2883,6 +3304,10 @@ impl App {
                 status,
                 panel_bottom_open,
                 file_open,
+                yaw,
+                pitch,
+                distance,
+                target,
             );
             *viewport_rect = Some(viewport);
             if ui_changed {
@@ -2962,9 +3387,9 @@ impl App {
         gfx.queue
             .write_buffer(&gfx.bg_uniform, 0, bytemuck::bytes_of(&bg_uniform));
         let eye = [
-            *distance * pitch.cos() * yaw.sin(),
-            *distance * pitch.sin(),
-            *distance * pitch.cos() * yaw.cos(),
+            target[0] + *distance * pitch.cos() * yaw.sin(),
+            target[1] + *distance * pitch.sin(),
+            target[2] + *distance * pitch.cos() * yaw.cos(),
         ];
         for (i, (obj, buffers)) in scene.objects.iter().zip(&gfx.objects).enumerate() {
             let uniform = object_uniform(
@@ -3083,7 +3508,7 @@ impl App {
         frame.present();
         if *export_png {
             *export_png = false;
-            *status = match gfx.render_png(scene, *yaw, *pitch, *distance, *material, render) {
+            *status = match gfx.render_png(scene, *yaw, *pitch, *distance, *target, *material, render) {
                 Ok(png) => match write_bytes("taliat3d.png", &png) {
                     Ok(p) => format!(
                         "PNG tersimpan ({} KB): {}",
@@ -3109,6 +3534,7 @@ impl Gfx {
         yaw: f32,
         pitch: f32,
         distance: f32,
+        target: Vec3,
         material: MaterialView,
         settings: &RenderSettings,
     ) -> Result<Vec<u8>, String> {
@@ -3148,11 +3574,11 @@ impl Gfx {
         let (mesh_pipeline, _line, bg_pipeline, shadow_pipeline) =
             make_pipelines(&self.device, &pipeline_layout, &shader, format);
 
-        let vp = view_projection(yaw, pitch, distance, width, height);
+        let vp = view_projection(yaw, pitch, distance, target, width, height);
         let eye = [
-            distance * pitch.cos() * yaw.sin(),
-            distance * pitch.sin(),
-            distance * pitch.cos() * yaw.cos(),
+            target[0] + distance * pitch.cos() * yaw.sin(),
+            target[1] + distance * pitch.sin(),
+            target[2] + distance * pitch.cos() * yaw.cos(),
         ];
         // Uniform latar + objek + bayangan khusus ukuran PNG.
         let mut bg = Uniform::base(IDENTITY, IDENTITY, [1.0; 4], [0.35, 0.65, 0.05, 8.0], [eye[0], eye[1], eye[2], 1.0]);
@@ -3312,6 +3738,8 @@ impl ApplicationHandler for App {
         self.ui_touches.clear();
         self.multitouch = false;
         self.pinch_distance = None;
+        self.two_finger_mid = None;
+        self.tap_start = None;
     }
 
     fn window_event(
@@ -3343,18 +3771,25 @@ impl ApplicationHandler for App {
                                 // Jari kedua turun: akhiri stroke sekali,
                                 // lalu tahan sculpt sampai semua jari lepas.
                                 self.multitouch = true;
+                                self.tap_start = None;
                                 self.end_stroke();
                                 self.end_gizmo_drag();
+                            } else if !self.multitouch
+                                && self.mode == Mode::Object
+                            {
+                                // Catat awal tap untuk pilih objek;
+                                // mengenai panah = drag gizmo, jauh dari
+                                // panah = orbit satu jari ala Blender.
+                                self.tap_start =
+                                    Some((pos, std::time::Instant::now()));
+                                self.start_gizmo_drag(pos);
                             } else if !self.multitouch
                                 && matches!(self.mode, Mode::Sculpt | Mode::Paint)
                             {
                                 self.sculpt_at(pos.0, pos.1);
-                            } else if !self.multitouch && self.mode == Mode::Object {
-                                // Mode Objek: mengenai panah = drag gizmo,
-                                // jauh dari panah = orbit seperti biasa.
-                                self.start_gizmo_drag(pos);
                             }
                             self.pinch_distance = None;
+                            self.two_finger_mid = None;
                         }
                     }
                     TouchPhase::Moved => {
@@ -3365,7 +3800,10 @@ impl ApplicationHandler for App {
                             return;
                         };
                         if self.touches.len() >= 2 {
-                            // Dua jari: pinch zoom + orbit dari titik tengah.
+                            // Dua jari ala Blender: cubit = zoom;
+                            // geser titik tengah = pan kamera, kecuali
+                            // mode Sculpt/Paint yang satu jarinya untuk
+                            // brush sehingga dua jari = orbit.
                             let pts: Vec<(f32, f32)> =
                                 self.touches.values().copied().collect();
                             let d = ((pts[0].0 - pts[1].0).powi(2)
@@ -3377,7 +3815,19 @@ impl ApplicationHandler for App {
                                     (self.distance * old / d).clamp(1.5, 15.0);
                             }
                             self.pinch_distance = Some(d);
-                            self.orbit((pos.0 - prev.0) * 0.5, (pos.1 - prev.1) * 0.5);
+                            let mid = (
+                                (pts[0].0 + pts[1].0) / 2.0,
+                                (pts[0].1 + pts[1].1) / 2.0,
+                            );
+                            if let Some(old_mid) = self.two_finger_mid {
+                                let (dx, dy) = (mid.0 - old_mid.0, mid.1 - old_mid.1);
+                                if matches!(self.mode, Mode::Sculpt | Mode::Paint) {
+                                    self.orbit(dx, dy);
+                                } else {
+                                    self.pan(dx, dy);
+                                }
+                            }
+                            self.two_finger_mid = Some(mid);
                         } else if self.multitouch {
                             // Sisa satu jari setelah pinch: orbit saja, jangan
                             // sculpt melompat ke posisi jari yang tersisa.
@@ -3387,9 +3837,30 @@ impl ApplicationHandler for App {
                         }
                     }
                     TouchPhase::Ended | TouchPhase::Cancelled => {
+                        let was_single = self.touches.len() == 1
+                            && self.touches.contains_key(&touch.id);
                         self.touches.remove(&touch.id);
                         self.ui_touches.remove(&touch.id);
                         self.pinch_distance = None;
+                        self.two_finger_mid = None;
+                        if was_single && !self.multitouch {
+                            // Tap singkat tanpa geser jauh dan tanpa
+                            // drag gizmo = pilih objek di bawah jari.
+                            if let Some((start, at)) = self.tap_start.take() {
+                                let moved = ((pos.0 - start.0).powi(2)
+                                    + (pos.1 - start.1).powi(2))
+                                .sqrt();
+                                if moved < 24.0
+                                    && at.elapsed()
+                                        < std::time::Duration::from_millis(300)
+                                    && self.gizmo_drag.is_none()
+                                {
+                                    self.tap_select(pos);
+                                }
+                            }
+                        } else {
+                            self.tap_start = None;
+                        }
                         if self.touches.is_empty() {
                             self.multitouch = false;
                             self.end_stroke();
@@ -3397,6 +3868,14 @@ impl ApplicationHandler for App {
                         }
                     }
                 }
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Right | MouseButton::Middle,
+                ..
+            } => {
+                // Desktop ala Blender: drag kanan/tengah = pan.
+                self.mouse_pan = state == ElementState::Pressed && !consumed;
             }
             WindowEvent::MouseInput {
                 state,
@@ -3417,7 +3896,10 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let pos = (position.x as f32, position.y as f32);
-                if self.mouse_down {
+                if self.mouse_pan {
+                    let prev = self.mouse_pos;
+                    self.pan(pos.0 - prev.0, pos.1 - prev.1);
+                } else if self.mouse_down {
                     let prev = self.mouse_pos;
                     self.pointer_drag(prev, pos);
                 }
@@ -3700,5 +4182,89 @@ mod tests {
         assert!(app.pitch <= 1.45);
         app.orbit(0.0, -20_000.0);
         assert!(app.pitch >= -1.45);
+    }
+
+    #[test]
+    fn ui_layout_portrait_and_landscape() {
+        // Portrait Pova 7 ~393x873: panel bawah, tanpa toolbar kiri.
+        let portrait = ui_layout(393.0, 873.0, true);
+        assert_eq!(portrait.orientation, Orientation::Portrait);
+        assert_eq!(portrait.toolbar_width, 0.0);
+        assert!(portrait.bottom_max <= 873.0 * 0.45 + 1e-4);
+        assert!(portrait.viewport_min_height >= 873.0 * 0.40 - 1e-4);
+        // Landscape 873x393: toolbar kiri + Properties kanan,
+        // viewport tengah tetap mayoritas lebar.
+        let landscape = ui_layout(873.0, 393.0, true);
+        assert_eq!(landscape.orientation, Orientation::Landscape);
+        assert_eq!(landscape.toolbar_width, 76.0);
+        assert_eq!(landscape.properties_width, 300.0);
+        assert!(landscape.viewport_min_width > 873.0 * 0.5);
+        assert!(landscape.header_max + landscape.bottom_max < 393.0 * 0.35);
+        // Properties dilipat: viewport makin lebar.
+        let folded = ui_layout(873.0, 393.0, false);
+        assert_eq!(folded.properties_width, 44.0);
+        assert!(folded.viewport_min_width > landscape.viewport_min_width);
+        // Layar landscape sempit: Properties dibatasi 36% lebar.
+        let narrow = ui_layout(640.0, 360.0, true);
+        assert!(narrow.properties_width <= 640.0 * 0.36 + 1e-4);
+        assert!(narrow.viewport_min_width > 0.0);
+        // Persegi dianggap portrait (aman untuk panel bawah).
+        assert_eq!(orientation_of(500.0, 500.0), Orientation::Portrait);
+    }
+
+    #[test]
+    fn view_presets_are_blender_like() {
+        let (yaw, pitch, dist, target) = view_preset(ViewPreset::Front);
+        assert_eq!((yaw, pitch), (0.0, 0.0));
+        assert_eq!(target, [0.0; 3]);
+        assert!(dist > 0.0);
+        let (yaw, pitch, _, _) = view_preset(ViewPreset::Side);
+        assert!((yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        assert_eq!(pitch, 0.0);
+        let (_, pitch, _, _) = view_preset(ViewPreset::Top);
+        assert!(pitch > 1.4 && pitch <= 1.45, "atas tanpa singularitas");
+        // Perspektif = sudut awal App.
+        let app = App::default();
+        let (yaw, pitch, dist, target) = view_preset(ViewPreset::Perspective);
+        assert_eq!((yaw, pitch, dist), (app.yaw, app.pitch, app.distance));
+        assert_eq!(target, app.target);
+    }
+
+    #[test]
+    fn pan_target_moves_scene_with_finger() {
+        // Kamera menghadap -Z: kanan=+X, atas=+Y.
+        let right = [1.0, 0.0, 0.0];
+        let up = [0.0, 1.0, 0.0];
+        // Drag kanan: target ke kiri (adegan ikut jari ke kanan).
+        let t = pan_target([0.0; 3], right, up, 100.0, 0.0, 4.5, 1000.0);
+        assert!(t[0] < 0.0 && t[1] == 0.0 && t[2] == 0.0);
+        // Drag bawah: target ke atas.
+        let t = pan_target([0.0; 3], right, up, 0.0, 100.0, 4.5, 1000.0);
+        assert!(t[1] > 0.0 && t[0] == 0.0);
+        // Tanpa drag tidak berubah; drag raksasa di-clamp.
+        assert_eq!(pan_target([1.0, 2.0, 3.0], right, up, 0.0, 0.0, 4.5, 1000.0), [1.0, 2.0, 3.0]);
+        let t = pan_target([0.0; 3], right, up, -1e6, 1e6, 4.5, 1000.0);
+        assert!(t.iter().all(|v| v.abs() <= 5.0));
+    }
+
+    #[test]
+    fn upright_rotation_maps_z_up_to_y_up() {
+        // Model Z-up tanpa rotasi: jadi -90 derajat di X.
+        let r = upright_rotation_x(0.0);
+        assert!((r + std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        // Titik tinggi (0,0,1) sesudah Rx(r): y'=c*0-s*1=1, z'=s*0+c*1=0.
+        let (s, c) = r.sin_cos();
+        assert!(((-s) - 1.0).abs() < 1e-6 && c.abs() < 1e-6);
+        // Empat kali tegakkan = kembali ke awal (ternormalisasi).
+        let mut r = 0.3;
+        for _ in 0..4 {
+            r = upright_rotation_x(r);
+        }
+        assert!((r - 0.3).abs() < 1e-5, "{r}");
+        // Selalu dalam -pi..pi.
+        for start in [-10.0, -3.0, 0.0, 3.0, 10.0] {
+            let r = upright_rotation_x(start);
+            assert!(r.abs() <= std::f32::consts::PI, "{start} -> {r}");
+        }
     }
 }
