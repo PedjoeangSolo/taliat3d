@@ -11,6 +11,8 @@ use winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{Window, WindowId};
 
+mod mcp;
+
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 // ---------- logging ----------
@@ -733,7 +735,11 @@ fn grade(color: vec3<f32>, frag_pos: vec2<f32>) -> vec3<f32> {
     // Tekstur diffuse (putih 1x1 bila objek tanpa tekstur) dikali
     // warna vertex/material. V dibalik: UV OBJ asal bawah-kiri,
     // gambar asal atas-kiri.
-    let tex = textureSample(diffuse_tex, diffuse_sampler, vec2<f32>(in.uv.x, 1.0 - in.uv.y)).rgb;
+    // Tekstur sRGB: hardware memberi nilai linear; encode ulang ke
+    // sRGB karena surface non-sRGB dan warna vertex/tint adalah nilai
+    // tampilan. Putih 1x1 tetap 1.0, jadi objek tanpa tekstur sama.
+    let tex_lin = textureSample(diffuse_tex, diffuse_sampler, vec2<f32>(in.uv.x, 1.0 - in.uv.y)).rgb;
+    let tex = mix(tex_lin * 12.92, 1.055 * pow(tex_lin, vec3<f32>(1.0 / 2.4)) - 0.055, step(vec3<f32>(0.0031308), tex_lin));
     let lit = in.color * tex * u.tint.rgb * shade
         + vec3<f32>(specular + fresnel)
         + vec3<f32>(0.85, 0.9, 1.0) * rim * 0.55;
@@ -896,14 +902,84 @@ fn texture_key(texture: &Option<taliat3d_core::Texture>) -> u64 {
     }
 }
 
+/// Dekode satu kanal sRGB 0..1 ke linear (rumus IEC 61966-2-1).
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Encode satu kanal linear 0..1 ke sRGB.
+fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Rantai mipmap lengkap (level 0 = gambar asli) hasil box filter 2x2
+/// di CPU. Rata-rata dihitung di ruang linear supaya mip jauh tidak
+/// menggelap (rata-rata byte sRGB langsung = terlalu gelap); alpha
+/// dirata-rata apa adanya. Dimensi ganjil: texel tepi dipakai ulang
+/// (clamp), ukuran level berikutnya ceil(w/2) x ceil(h/2) sesuai
+/// aturan wgpu. Biaya sekali saat tekstur dipasang, bukan per frame.
+fn mip_chain(width: u32, height: u32, rgba: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
+    let mut levels = vec![(width, height, rgba.to_vec())];
+    loop {
+        let (w, h, prev) = levels.last().unwrap();
+        if *w == 1 && *h == 1 {
+            break;
+        }
+        let (nw, nh) = ((w.div_ceil(2)).max(1), (h.div_ceil(2)).max(1));
+        let mut next = vec![0u8; (nw * nh * 4) as usize];
+        for y in 0..nh {
+            for x in 0..nw {
+                let mut sum = [0.0f32; 4];
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let sx = (x * 2 + dx).min(w - 1);
+                        let sy = (y * 2 + dy).min(h - 1);
+                        let i = ((sy * w + sx) * 4) as usize;
+                        for c in 0..3 {
+                            sum[c] += srgb_to_linear(prev[i + c] as f32 / 255.0);
+                        }
+                        sum[3] += prev[i + 3] as f32 / 255.0;
+                    }
+                }
+                let o = ((y * nw + x) * 4) as usize;
+                for c in 0..3 {
+                    next[o + c] = (linear_to_srgb(sum[c] / 4.0) * 255.0).round() as u8;
+                }
+                next[o + 3] = (sum[3] / 4.0 * 255.0).round() as u8;
+            }
+        }
+        levels.push((nw, nh, next));
+    }
+    levels
+}
+
 /// Upload tekstur diffuse ke GPU; None bila dekode gagal (pemanggil
-/// memakai putih polos). Tanpa mipmap: filter linear saja.
+/// memakai putih polos).
+///
+/// Format Rgba8UnormSrgb: diffuse PNG/JPG memang sRGB, jadi hardware
+/// mendekode ke linear sebelum filter/mip (filter linear yang benar,
+/// tidak menggelap/menyilaukan di kejauhan). Surface viewport sengaja
+/// non-sRGB (egui mengharapkan gamma) dan warna vertex/tint adalah
+/// nilai tampilan, jadi shader meng-encode ulang hasil sample ke
+/// sRGB — kecerahan tekstur sama seperti sebelum v1.5.1, jalur warna
+/// non-tekstur dan ekspor PNG (format Unorm, shader sama) tidak
+/// berubah.
 fn upload_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     texture: &taliat3d_core::Texture,
 ) -> Option<wgpu::TextureView> {
     let (width, height, rgba) = decode_texture(&texture.encoded)?;
+    let levels = mip_chain(width, height, &rgba);
     let gpu = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("diffuse"),
         size: wgpu::Extent3d {
@@ -911,32 +987,38 @@ fn upload_texture(
             height,
             depth_or_array_layers: 1,
         },
-        mip_level_count: 1,
+        mip_level_count: levels.len() as u32,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &gpu,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        &rgba,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(width * 4),
-            rows_per_image: Some(height),
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
+    for (level, (w, h, data)) in levels.iter().enumerate() {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &gpu,
+                mip_level: level as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(*h),
+            },
+            wgpu::Extent3d {
+                width: *w,
+                height: *h,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    log(&format!(
+        "tekstur GPU diupload: {width}x{height}, {} level mip",
+        levels.len()
+    ));
     Some(gpu.create_view(&wgpu::TextureViewDescriptor::default()))
 }
 
@@ -1110,14 +1192,60 @@ fn object_uniform(
     uniform
 }
 
+/// Inisialisasi grafis yang sedang berjalan di thread pekerja.
+/// `cancelled` disetel saat aplikasi di-suspend di tengah inisialisasi:
+/// hasil pekerja dibuang dan inisialisasi diulang saat resume, supaya
+/// surface lama yang sudah tidak valid tidak dipakai.
+struct GfxPending {
+    rx: std::sync::mpsc::Receiver<Option<Gfx>>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
 impl Gfx {
-    fn new(event_loop: &ActiveEventLoop) -> Option<Self> {
+    /// Mulai inisialisasi grafis TANPA memblokir thread event/UI.
+    ///
+    /// Diagnosis ANR startup (emulator SwiftShader, dialog "Taliat3D
+    /// isn't responding"): dulu `resumed()` memanggil request_adapter
+    /// + request_device + compile pipeline secara sinkron. Di GPU
+    /// software itu bisa >5 detik; selama itu thread event tidak
+    /// menguras antrean input GameActivity, Android menganggap
+    /// aplikasi tidak merespons (input dispatch timeout) dan
+    /// menampilkan dialog ANR. Di HP asli lebih cepat, tapi prinsipnya
+    /// sama dan driver lambat bisa memicunya.
+    ///
+    /// Sekarang hanya create_window yang di thread event (cepat dan
+    /// memang harus di sana); sisanya — instance, surface, adapter,
+    /// device, compile shader/pipeline, egui renderer — di thread
+    /// pekerja. Thread event tetap memproses event (sentuhan selama
+    /// memuat diabaikan, bukan menumpuk), dan hasil diambil di
+    /// `about_to_wait` lewat channel.
+    fn start(event_loop: &ActiveEventLoop) -> Option<GfxPending> {
         let window = Arc::new(
             event_loop
                 .create_window(Window::default_attributes().with_title("Taliat3D"))
                 .map_err(|e| log(&format!("create_window gagal: {e}")))
                 .ok()?,
         );
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_cancelled = cancelled.clone();
+        std::thread::Builder::new()
+            .name("taliat3d-gfx-init".into())
+            .spawn(move || {
+                let _ = tx.send(Self::build(window, &worker_cancelled));
+            })
+            .map_err(|e| log(&format!("thread inisialisasi grafis gagal: {e}")))
+            .ok()?;
+        Some(GfxPending { rx, cancelled })
+    }
+
+    /// Isi inisialisasi berat; jalan di thread pekerja, bukan UI.
+    fn build(
+        window: Arc<Window>,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let started = std::time::Instant::now();
         let size = window.inner_size();
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
@@ -1127,8 +1255,6 @@ impl Gfx {
             .create_surface(window.clone())
             .map_err(|e| log(&format!("create_surface gagal: {e}")))
             .ok()?;
-        // shortcut: inisialisasi grafis sinkron di resumed (standar winit);
-        // pindah ke async/thread bila terbukti memicu ANR di HP.
         let adapter = pollster::block_on(instance.request_adapter(
             &wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -1151,6 +1277,17 @@ impl Gfx {
             log("request_adapter: tidak ada adapter yang cocok");
             None
         })?;
+        if cancelled.load(Ordering::Relaxed) {
+            log("inisialisasi grafis dibatalkan (suspend) sebelum request_device");
+            return None;
+        }
+        let info = adapter.get_info();
+        log(&format!(
+            "adapter grafis: {} ({:?}), {} ms",
+            info.name,
+            info.backend,
+            started.elapsed().as_millis()
+        ));
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("taliat3d"),
@@ -1190,6 +1327,10 @@ impl Gfx {
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
+        if cancelled.load(Ordering::Relaxed) {
+            log("inisialisasi grafis dibatalkan (suspend) sebelum configure surface");
+            return None;
+        }
         surface.configure(&device, &config);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1249,7 +1390,8 @@ impl Gfx {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            // Sama seperti tekstur diffuse (sRGB); 255 tetap 1.0.
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -1279,6 +1421,11 @@ impl Gfx {
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            // Trilinear: transisi antar level mip halus, tekstur jauh
+            // tidak berkilau (shimmer) saat orbit.
+            mipmap_filter: wgpu::FilterMode::Linear,
+            lod_min_clamp: 0.0,
+            lod_max_clamp: 12.0,
             ..Default::default()
         });
 
@@ -1331,6 +1478,10 @@ impl Gfx {
         let egui_renderer =
             egui_wgpu::Renderer::new(&device, format, Some(DEPTH_FORMAT), 1, false);
 
+        log(&format!(
+            "grafis siap dalam {} ms (thread pekerja, UI tidak diblokir)",
+            started.elapsed().as_millis()
+        ));
         Some(Self {
             depth_view: make_depth(&device, config.width, config.height),
             window,
@@ -1843,6 +1994,15 @@ fn load_draft() -> Option<Scene> {
 }
 
 // ---------- aplikasi ----------
+/// Aksi server MCP dari UI, dieksekusi App sesudah frame UI.
+#[derive(Clone, Copy, PartialEq)]
+enum McpAction {
+    None,
+    Start,
+    Stop,
+    RegenerateToken,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Object,
@@ -1854,6 +2014,14 @@ enum Mode {
 
 struct App {
     gfx: Option<Gfx>,
+    // Inisialisasi grafis async (v1.5.1 anti-ANR): Some selama thread
+    // pekerja belum selesai; event tetap diproses/dibuang, bukan
+    // menumpuk di antrean input.
+    gfx_pending: Option<GfxPending>,
+    // Keadaan resume terakhir, untuk memutuskan hasil pekerja dipakai
+    // atau inisialisasi diulang sesudah suspend di tengah jalan.
+    resumed: bool,
+    first_frame_logged: bool,
     scene: Scene,
     history: History,
     mode: Mode,
@@ -1917,12 +2085,24 @@ struct App {
     // autosave draft: tertunda + throttle agar slider tidak menulis tiap frame
     autosave_pending: bool,
     last_autosave: Option<std::time::Instant>,
+    // Server MCP tertanam (v1.6): default mati, toggle di menu File.
+    mcp_enabled: bool,
+    mcp_server: Option<mcp::McpServer>,
+    mcp_token: Arc<std::sync::RwLock<String>>,
+    mcp_cmd_tx: std::sync::mpsc::Sender<mcp::McpCommand>,
+    mcp_cmd_rx: std::sync::mpsc::Receiver<mcp::McpCommand>,
+    mcp_status: String,
+    mcp_last_marker_check: Option<std::time::Instant>,
 }
 
 impl Default for App {
     fn default() -> Self {
+        let (mcp_cmd_tx, mcp_cmd_rx) = std::sync::mpsc::channel();
         Self {
             gfx: None,
+            gfx_pending: None,
+            resumed: false,
+            first_frame_logged: false,
             scene: Scene::new(),
             history: History::new(),
             mode: Mode::Object,
@@ -1966,11 +2146,147 @@ impl Default for App {
             multitouch: false,
             autosave_pending: false,
             last_autosave: None,
+            mcp_enabled: false,
+            mcp_server: None,
+            mcp_token: Arc::new(std::sync::RwLock::new(mcp::generate_token())),
+            mcp_cmd_tx,
+            mcp_cmd_rx,
+            mcp_status: "Mati. Nyalakan hanya di jaringan tepercaya / Tailscale.".into(),
+            mcp_last_marker_check: None,
+        }
+    }
+}
+
+
+/// Nyalakan server MCP; status berisi alamat terdeteksi, token tidak
+/// pernah dilog. Dipakai toggle UI, resume, dan penanda uji.
+fn start_mcp_server(
+    server: &mut Option<mcp::McpServer>,
+    token: &Arc<std::sync::RwLock<String>>,
+    cmd_tx: &std::sync::mpsc::Sender<mcp::McpCommand>,
+    status: &mut String,
+    enabled: &mut bool,
+) {
+    if server.is_some() {
+        return;
+    }
+    match mcp::McpServer::start(token.clone(), cmd_tx.clone()) {
+        Ok(started) => {
+            let port = started.port;
+            *server = Some(started);
+            let addresses = mcp::local_addresses();
+            let mut lines = vec![format!("Jalan di port {port}, endpoint /mcp")];
+            for ip in &addresses {
+                let label = if mcp::is_tailscale_ip(ip) {
+                    "Tailscale"
+                } else {
+                    "Lokal"
+                };
+                lines.push(format!("{label}: http://{ip}:{port}/mcp"));
+            }
+            if !addresses.iter().any(|ip| mcp::is_tailscale_ip(ip)) {
+                lines.push(
+                    "Alamat Tailscale (100.x) tidak terdeteksi otomatis; lihat aplikasi Tailscale, port & endpoint sama."
+                        .into(),
+                );
+            }
+            *status = lines.join("\n");
+            log("server MCP jalan");
+        }
+        Err(e) => {
+            *enabled = false;
+            *status = format!("Gagal menyalakan server MCP: {e}");
+            log(&format!("server MCP gagal jalan: {e}"));
         }
     }
 }
 
 impl App {
+    fn mcp_start(&mut self) {
+        start_mcp_server(
+            &mut self.mcp_server,
+            &self.mcp_token,
+            &self.mcp_cmd_tx,
+            &mut self.mcp_status,
+            &mut self.mcp_enabled,
+        );
+    }
+
+    fn mcp_stop(&mut self) {
+        if let Some(server) = self.mcp_server.take() {
+            server.stop();
+            log("server MCP mati");
+        }
+    }
+
+    /// Eksekusi perintah MCP yang mengantre, di thread UI/render ini.
+    /// Thread server tidak pernah menyentuh scene.
+    fn drain_mcp(&mut self) {
+        while let Ok(command) = self.mcp_cmd_rx.try_recv() {
+            let name = command.name.clone();
+            let result =
+                mcp::execute_tool(&mut self.scene, &mut self.history, &name, &command.args);
+            let reply = match result {
+                Ok((json, effect)) => {
+                    match effect {
+                        mcp::McpEffect::SceneChanged => {
+                            self.dirty = true;
+                            self.autosave_pending = true;
+                            self.status = format!("MCP: {name} selesai.");
+                        }
+                        mcp::McpEffect::SaveDraft => {
+                            save_draft(&self.scene);
+                            self.autosave_pending = false;
+                            self.last_autosave = Some(std::time::Instant::now());
+                            self.status = "MCP: draft tersimpan.".into();
+                        }
+                        mcp::McpEffect::None => {}
+                    }
+                    Ok(json)
+                }
+                Err(message) => Err(message),
+            };
+            let _ = command.reply.send(reply);
+        }
+    }
+
+    /// Jalur uji jujur untuk smoke test: file penanda mcp-uji.txt di
+    /// folder internal aplikasi (hanya bisa ditulis aplikasi sendiri
+    /// atau run-as pada APK debug) berisi token uji; aplikasi
+    /// membacanya, menghapus penanda, dan menyalakan server dengan
+    /// token itu. Token tidak dilog. Di luar uji, toggle UI jalurnya.
+    fn check_mcp_marker(&mut self) {
+        // Server hanya jalan saat aplikasi di depan; penanda menunggu
+        // sampai resume berikutnya.
+        if !self.resumed {
+            return;
+        }
+        if self
+            .mcp_last_marker_check
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(500))
+        {
+            return;
+        }
+        self.mcp_last_marker_check = Some(std::time::Instant::now());
+        let Some(dir) = bridge_dir() else { return };
+        let path = dir.join("mcp-uji.txt");
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let _ = std::fs::remove_file(&path);
+        let token = content.trim().to_string();
+        if token.len() < 16 {
+            log("penanda uji MCP ditolak: token terlalu pendek");
+            return;
+        }
+        if let Ok(mut guard) = self.mcp_token.write() {
+            *guard = token;
+        }
+        self.mcp_enabled = true;
+        self.mcp_start();
+        log("server MCP dinyalakan lewat penanda uji");
+    }
+
     fn camera(&self) -> (Vec3, Vec3, Vec3, Vec3) {
         // (eye, forward, right, up)
         let eye = [
@@ -3103,8 +3419,13 @@ fn ui(
     pitch: &mut f32,
     distance: &mut f32,
     target: &mut Vec3,
-) -> (bool, egui::Rect) {
+    mcp_enabled: bool,
+    mcp_running: bool,
+    mcp_token: &Arc<std::sync::RwLock<String>>,
+    mcp_status: &str,
+) -> (bool, egui::Rect, McpAction) {
     let mut changed = false;
+    let mut mcp_action = McpAction::None;
     // v1.4 ala Blender: layout mengikuti orientasi sistem.
     // Landscape = toolbar kiri + Properties kanan; portrait = panel
     // bawah seperti v1.2/v1.3. panel_bottom_open dipakai bersama
@@ -3452,6 +3773,71 @@ fn ui(
                             }
                         });
                         ui.separator();
+                        // Server MCP tertanam (v1.6): AI (mis. Argenta
+                        // via Tailscale) bisa membuat/mengubah bentuk
+                        // di scene ini. Default mati; token wajib.
+                        ui.heading("Server MCP");
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "AI terhubung bisa membuat/mengubah bentuk 3D di scene ini, terlihat real-time. Hanya nyalakan di jaringan tepercaya / Tailscale, matikan bila tidak dipakai.",
+                                )
+                                .small(),
+                            )
+                            .wrap(),
+                        );
+                        let toggle_label = if mcp_running {
+                            "Server MCP: JALAN — tap untuk matikan"
+                        } else if mcp_enabled {
+                            "Server MCP: menyala tapi berhenti — tap untuk matikan"
+                        } else {
+                            "Server MCP: MATI — tap untuk nyalakan"
+                        };
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 48.0],
+                                egui::Button::new(
+                                    egui::RichText::new(toggle_label).size(15.0),
+                                )
+                                .selected(mcp_running),
+                            )
+                            .clicked()
+                        {
+                            mcp_action = if mcp_enabled {
+                                McpAction::Stop
+                            } else {
+                                McpAction::Start
+                            };
+                        }
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(mcp_status).small())
+                                .wrap(),
+                        );
+                        ui.label("Token akses (wajib, jangan dibagikan):");
+                        let token_text = mcp_token
+                            .read()
+                            .map(|t| t.clone())
+                            .unwrap_or_default();
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&token_text).monospace().size(13.0),
+                            )
+                            .selectable(true)
+                            .wrap(),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.add_sized([col, 44.0], big("Salin token")).clicked() {
+                                ui.ctx().copy_text(token_text.clone());
+                                *status = "Token MCP tersalin.".into();
+                            }
+                            if ui
+                                .add_sized([col, 44.0], big("Buat ulang token"))
+                                .clicked()
+                            {
+                                mcp_action = McpAction::RegenerateToken;
+                            }
+                        });
+                        ui.separator();
                         ui.add(
                             egui::Label::new(egui::RichText::new(&*status).small()).wrap(),
                         );
@@ -3718,11 +4104,13 @@ fn ui(
             painter.circle_filled(b, 3.5, color);
         }
     }
-    (changed, viewport)
+    (changed, viewport, mcp_action)
 }
 
 impl App {
     fn render(&mut self) {
+        self.check_mcp_marker();
+        self.drain_mcp();
         let App {
             gfx,
             scene,
@@ -3755,6 +4143,12 @@ impl App {
             target,
             autosave_pending,
             last_autosave,
+            first_frame_logged,
+            mcp_enabled,
+            mcp_server,
+            mcp_token,
+            mcp_cmd_tx,
+            mcp_status,
             ..
         } = self;
         let Some(gfx) = gfx.as_mut() else { return };
@@ -3844,6 +4238,7 @@ impl App {
                                 history.push(&before);
                                 *dirty = true;
                                 *autosave_pending = true;
+                                log(&format!("impor selesai: {file_name}: {summary}"));
                                 *status = format!("OBJ {file_name} diimpor: {summary}. Bila rebahan: mode Objek > Tegakkan.");
                             }
                             Err(e) => *status = format!("File {file_name} rusak: {e}"),
@@ -3882,8 +4277,10 @@ impl App {
             None => {}
         }
         let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
+        let mut mcp_action = McpAction::None;
+        let mcp_running = mcp_server.is_some();
         let full_output = gfx.egui_ctx.run(raw_input, |ctx| {
-            let (ui_changed, viewport) = ui(
+            let (ui_changed, viewport, action) = ui(
                 ctx,
                 scene,
                 history,
@@ -3913,13 +4310,40 @@ impl App {
                 pitch,
                 distance,
                 target,
+                *mcp_enabled,
+                mcp_running,
+                mcp_token,
+                mcp_status,
             );
+            mcp_action = action;
             *viewport_rect = Some(viewport);
             if ui_changed {
                 *dirty = true;
                 *autosave_pending = true;
             }
         });
+        match mcp_action {
+            McpAction::Start => {
+                *mcp_enabled = true;
+                start_mcp_server(mcp_server, mcp_token, mcp_cmd_tx, mcp_status, mcp_enabled);
+            }
+            McpAction::Stop => {
+                *mcp_enabled = false;
+                if let Some(server) = mcp_server.take() {
+                    server.stop();
+                    log("server MCP mati");
+                }
+                *mcp_status =
+                    "Mati. Nyalakan hanya di jaringan tepercaya / Tailscale.".into();
+            }
+            McpAction::RegenerateToken => {
+                if let Ok(mut guard) = mcp_token.write() {
+                    *guard = mcp::generate_token();
+                }
+                *status = "Token MCP baru dibuat; token lama tidak berlaku.".into();
+            }
+            McpAction::None => {}
+        }
         // Autosave perubahan UI/transform, maksimal sekali per 3 detik.
         if *autosave_pending
             && last_autosave
@@ -4111,6 +4535,10 @@ impl App {
         egui_cmds.push(encoder.finish());
         gfx.queue.submit(egui_cmds);
         frame.present();
+        if !*first_frame_logged {
+            *first_frame_logged = true;
+            log("frame pertama tampil");
+        }
         if *export_png {
             *export_png = false;
             *status = match gfx.render_png(scene, *yaw, *pitch, *distance, *target, *material, render) {
@@ -4322,16 +4750,27 @@ impl Gfx {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.gfx.is_none() {
-            self.gfx = Gfx::new(event_loop);
-            self.dirty = true;
-            if self.gfx.is_none() {
+        self.resumed = true;
+        if self.mcp_enabled && self.mcp_server.is_none() {
+            self.mcp_start();
+        }
+        // Mulai inisialisasi di thread pekerja dan langsung kembali:
+        // thread event tidak boleh berhenti >5 detik (ANR). Hasilnya
+        // diambil di about_to_wait.
+        if self.gfx.is_none() && self.gfx_pending.is_none() {
+            self.gfx_pending = Gfx::start(event_loop);
+            if self.gfx_pending.is_none() {
                 self.status = "Gagal membuat permukaan grafis.".into();
+            } else {
+                self.status = "Memuat grafis…".into();
             }
         }
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        self.resumed = false;
+        // Server hanya jalan saat aplikasi hidup di depan.
+        self.mcp_stop();
         // Simpan draft sebelum surface dibuang: scene selamat dari recreate.
         self.end_stroke();
         self.end_gizmo_drag();
@@ -4339,6 +4778,14 @@ impl ApplicationHandler for App {
         self.flush_autosave(true);
         // Surface Android tidak valid setelah suspend; buat ulang saat resume.
         self.gfx = None;
+        // Inisialisasi yang masih jalan dibatalkan; receiver tetap
+        // dipegang supaya inisialisasi baru tidak tumpang tindih
+        // dengan pekerja lama (hasilnya dibuang di about_to_wait).
+        if let Some(pending) = &self.gfx_pending {
+            pending
+                .cancelled
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.touches.clear();
         self.ui_touches.clear();
         self.multitouch = false;
@@ -4347,12 +4794,78 @@ impl ApplicationHandler for App {
         self.tap_start = None;
     }
 
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.check_mcp_marker();
+        self.drain_mcp();
+        use std::sync::mpsc::TryRecvError;
+        let Some(pending) = &self.gfx_pending else {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+            return;
+        };
+        match pending.rx.try_recv() {
+            Ok(result) => {
+                let was_cancelled = pending
+                    .cancelled
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                self.gfx_pending = None;
+                if self.resumed && !was_cancelled {
+                    match result {
+                        Some(mut gfx) => {
+                            // Ukuran bisa berubah selama memuat
+                            // (rotasi); samakan dengan window sekarang.
+                            let size = gfx.window.inner_size();
+                            gfx.resize(size.width, size.height);
+                            gfx.window.request_redraw();
+                            self.gfx = Some(gfx);
+                            self.dirty = true;
+                            self.status = "Objek: seret untuk orbit, tap objek untuk memilih, dua jari geser/zoom kamera. Sculpt untuk membentuk.".into();
+                        }
+                        None => {
+                            self.status = "Gagal membuat permukaan grafis.".into();
+                        }
+                    }
+                } else if self.resumed {
+                    // Suspend lalu resume lagi sebelum pekerja lama
+                    // selesai: ulangi inisialisasi dari awal.
+                    self.gfx_pending = Gfx::start(event_loop);
+                    if self.gfx_pending.is_none() {
+                        self.status = "Gagal membuat permukaan grafis.".into();
+                    }
+                }
+                event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+            }
+            Err(TryRecvError::Empty) => {
+                // Bangun lagi sebentar lagi untuk mengecek channel;
+                // di antaranya thread event bebas memproses input.
+                event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                    std::time::Instant::now() + std::time::Duration::from_millis(50),
+                ));
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.gfx_pending = None;
+                if self.resumed {
+                    self.status = "Gagal membuat permukaan grafis.".into();
+                }
+                event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+            }
+        }
+    }
+
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        // Selama grafis dimuat di thread pekerja event tetap datang
+        // dan harus dikuras supaya antrean input tidak memicu ANR;
+        // sentuhan diabaikan, tutup aplikasi tetap dihormati.
+        if self.gfx.is_none() {
+            if matches!(event, WindowEvent::CloseRequested) {
+                event_loop.exit();
+            }
+            return;
+        }
         let Some(gfx) = &mut self.gfx else { return };
         let consumed = gfx.egui_state.on_window_event(&gfx.window, &event).consumed;
 
@@ -4964,5 +5477,39 @@ f 4/1 5/2 6/3
         assert!(scene.objects[before + 1].texture.is_some());
         assert!(summary.contains("2 objek, 2 bertekstur"), "{summary}");
         assert!(summary.contains("sisa.png"), "{summary}");
+    }
+
+    #[test]
+    fn srgb_roundtrip_and_mip_chain() {
+        for v in [0.0f32, 0.04, 0.18, 0.5, 0.85, 1.0] {
+            assert!((linear_to_srgb(srgb_to_linear(v)) - v).abs() < 1e-5, "{v}");
+        }
+        // 4x2 hitam-putih: level 4x2, 2x1, 1x1. Rata-rata linear
+        // hitam+putih = 0,5 linear -> sRGB ~188, BUKAN 128 (rata-rata
+        // byte) yang akan menggelapkan tekstur di kejauhan.
+        let mut rgba = Vec::new();
+        for _ in 0..4 {
+            rgba.extend_from_slice(&[0, 0, 0, 255]);
+            rgba.extend_from_slice(&[255, 255, 255, 255]);
+        }
+        let levels = mip_chain(4, 2, &rgba);
+        let dims: Vec<(u32, u32)> = levels.iter().map(|(w, h, _)| (*w, *h)).collect();
+        assert_eq!(dims, vec![(4, 2), (2, 1), (1, 1)]);
+        assert_eq!(levels[0].2, rgba, "level 0 gambar asli apa adanya");
+        let mid = levels[1].2[0];
+        assert!((185..=191).contains(&mid), "mip tengah {mid}, mau ~188");
+        assert_eq!(levels[2].2[3], 255, "alpha utuh");
+        // Dimensi ganjil tidak panic dan tetap berakhir 1x1.
+        let odd = mip_chain(3, 5, &[10, 20, 30, 40].repeat(15));
+        let dims: Vec<(u32, u32)> = odd.iter().map(|(w, h, _)| (*w, *h)).collect();
+        assert_eq!(dims, vec![(3, 5), (2, 3), (1, 2), (1, 1)]);
+        for (w, h, data) in &odd {
+            assert_eq!(data.len(), (w * h * 4) as usize);
+        }
+        // Warna solid tetap solid di semua level.
+        let solid = mip_chain(8, 8, &[200, 40, 90, 255].repeat(64));
+        assert!(solid.iter().all(|(_, _, d)| d
+            .chunks_exact(4)
+            .all(|px| px == [200, 40, 90, 255])));
     }
 }
