@@ -123,6 +123,118 @@ fn world_delta_to_local(obj: &taliat3d_core::Object, d: Vec3) -> Vec3 {
     ]
 }
 
+// ---------- gizmo transform (fungsi murni, diuji unit) ----------
+const GIZMO_LEN: f32 = 1.2; // panjang panah dalam satuan dunia
+const GIZMO_PICK_PX: f32 = 48.0; // ambang sentuh ke segmen panah (piksel fisik)
+
+#[derive(Clone, Copy, PartialEq)]
+enum GizmoMode {
+    Move,
+    Rotate,
+    Scale,
+}
+
+#[derive(Clone, Copy)]
+struct GizmoDrag {
+    axis: usize,
+    seg: ((f32, f32), (f32, f32)), // segmen layar saat drag mulai (stabil)
+}
+
+fn view_projection(yaw: f32, pitch: f32, distance: f32, width: u32, height: u32) -> Mat4 {
+    let eye = [
+        distance * pitch.cos() * yaw.sin(),
+        distance * pitch.sin(),
+        distance * pitch.cos() * yaw.cos(),
+    ];
+    let aspect = width.max(1) as f32 / height.max(1) as f32;
+    mul(
+        perspective(50f32.to_radians(), aspect, 0.05, 100.0),
+        look_at(eye, [0.0; 3], [0.0, 1.0, 0.0]),
+    )
+}
+
+/// Titik dunia -> piksel fisik layar. None bila di belakang kamera.
+fn project_to_screen(vp: Mat4, p: Vec3, width: u32, height: u32) -> Option<(f32, f32)> {
+    let clip = [
+        vp[0] * p[0] + vp[4] * p[1] + vp[8] * p[2] + vp[12],
+        vp[1] * p[0] + vp[5] * p[1] + vp[9] * p[2] + vp[13],
+        vp[3] * p[0] + vp[7] * p[1] + vp[11] * p[2] + vp[15],
+    ];
+    if clip[2] <= 1e-6 {
+        return None;
+    }
+    let (ndc_x, ndc_y) = (clip[0] / clip[2], clip[1] / clip[2]);
+    Some((
+        (ndc_x + 1.0) / 2.0 * width as f32,
+        (1.0 - ndc_y) / 2.0 * height as f32,
+    ))
+}
+
+/// Segmen layar 3 panah sumbu dari pusat objek aktif.
+fn gizmo_segments(
+    vp: Mat4,
+    center: Vec3,
+    width: u32,
+    height: u32,
+) -> Option<[((f32, f32), (f32, f32)); 3]> {
+    let a = project_to_screen(vp, center, width, height)?;
+    let mut out = [(a, a); 3];
+    for (axis, seg) in out.iter_mut().enumerate() {
+        let mut tip = center;
+        tip[axis] += GIZMO_LEN;
+        *seg = (a, project_to_screen(vp, tip, width, height)?);
+    }
+    Some(out)
+}
+
+fn point_segment_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (ab, ap) = ((b.0 - a.0, b.1 - a.1), (p.0 - a.0, p.1 - a.1));
+    let len2 = ab.0 * ab.0 + ab.1 * ab.1;
+    let t = if len2 > 0.0 {
+        ((ap.0 * ab.0 + ap.1 * ab.1) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (dx, dy) = (ap.0 - ab.0 * t, ap.1 - ab.1 * t);
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Sumbu terdekat dalam ambang, bila ada.
+fn pick_gizmo_axis(
+    pos: (f32, f32),
+    segments: &[((f32, f32), (f32, f32)); 3],
+    threshold: f32,
+) -> Option<usize> {
+    segments
+        .iter()
+        .enumerate()
+        .map(|(axis, &(a, b))| (axis, point_segment_distance(pos, a, b)))
+        .filter(|&(_, d)| d <= threshold)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(axis, _)| axis)
+}
+
+/// Delta layar -> delta dunia sepanjang sumbu: proyeksi ke arah sumbu di
+/// layar, diskala panjang segmen (GIZMO_LEN dunia = panjang segmen piksel).
+/// Sumbu menghadap kamera (segmen ~0 px) menghasilkan 0.
+fn screen_delta_to_axis_world(
+    from: (f32, f32),
+    to: (f32, f32),
+    seg: ((f32, f32), (f32, f32)),
+) -> f32 {
+    let axis_px = (seg.1 .0 - seg.0 .0, seg.1 .1 - seg.0 .1);
+    let len = (axis_px.0 * axis_px.0 + axis_px.1 * axis_px.1).sqrt();
+    if len < 1.0 {
+        return 0.0;
+    }
+    let along_px = ((to.0 - from.0) * axis_px.0 + (to.1 - from.1) * axis_px.1) / len;
+    along_px / len * GIZMO_LEN
+}
+
+fn project_file_name(slot: usize) -> String {
+    format!("taliat3d-project-{slot}.txt")
+}
+
 // ---------- GPU ----------
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -668,6 +780,9 @@ struct App {
     brush: Brush,
     brush_radius: f32,
     brush_strength: f32,
+    slot: usize,
+    gizmo_mode: GizmoMode,
+    gizmo_drag: Option<GizmoDrag>,
     status: String,
     dirty: bool,
     // kamera orbit
@@ -702,6 +817,9 @@ impl Default for App {
             brush: Brush::Draw,
             brush_radius: 0.45,
             brush_strength: 0.35,
+            slot: 1,
+            gizmo_mode: GizmoMode::Move,
+            gizmo_drag: None,
             status: "Mode Sculpt: usap sphere untuk membentuk. Dua jari = orbit/zoom.".into(),
             dirty: true,
             yaw: 0.6,
@@ -778,7 +896,9 @@ impl App {
         let world_hit = taliat3d_core::transform_point(obj, hit);
         let (center, strength, grab_delta) = match self.brush {
             Brush::Draw | Brush::Inflate => (hit, self.brush_strength * 0.12, [0.0; 3]),
-            Brush::Smooth | Brush::Flatten => (hit, self.brush_strength, [0.0; 3]),
+            Brush::Smooth | Brush::Flatten | Brush::Crease => {
+                (hit, self.brush_strength, [0.0; 3])
+            }
             Brush::Grab => {
                 let center = *self.grab_center.get_or_insert(hit);
                 let delta_world = match self.grab_prev_world {
@@ -828,10 +948,73 @@ impl App {
         self.last_autosave = Some(std::time::Instant::now());
     }
 
+    /// Mulai drag gizmo bila sentuhan mengenai panah (mode Objek).
+    /// History di-push sekali di sini; true = sentuhan milik gizmo.
+    fn start_gizmo_drag(&mut self, pos: (f32, f32)) -> bool {
+        if self.mode != Mode::Object {
+            return false;
+        }
+        let Some(gfx) = &self.gfx else { return false };
+        let (width, height) = (gfx.config.width, gfx.config.height);
+        let vp = view_projection(self.yaw, self.pitch, self.distance, width, height);
+        let center = self.scene.objects[self.scene.active].position;
+        let Some(segments) = gizmo_segments(vp, center, width, height) else {
+            return false;
+        };
+        let Some(axis) = pick_gizmo_axis(pos, &segments, GIZMO_PICK_PX) else {
+            return false;
+        };
+        self.history.push(&self.scene);
+        self.gizmo_drag = Some(GizmoDrag {
+            axis,
+            seg: segments[axis],
+        });
+        true
+    }
+
+    fn end_gizmo_drag(&mut self) {
+        if self.gizmo_drag.take().is_some() {
+            self.autosave_pending = true;
+            self.flush_autosave(true);
+        }
+    }
+
     fn pointer_drag(&mut self, from: (f32, f32), to: (f32, f32)) {
-        match self.mode {
-            Mode::Object => self.orbit(to.0 - from.0, to.1 - from.1),
-            Mode::Sculpt => self.sculpt_at(to.0, to.1),
+        if self.mode == Mode::Object {
+            if let Some(drag) = self.gizmo_drag {
+                let obj = self.scene.active_mut();
+                match self.gizmo_mode {
+                    GizmoMode::Move => {
+                        let d = screen_delta_to_axis_world(from, to, drag.seg);
+                        obj.position[drag.axis] =
+                            (obj.position[drag.axis] + d).clamp(-3.0, 3.0);
+                    }
+                    GizmoMode::Rotate => {
+                        let r = (obj.rotation[drag.axis] + (to.0 - from.0) * 0.01)
+                            .rem_euclid(std::f32::consts::TAU);
+                        obj.rotation[drag.axis] = if r > std::f32::consts::PI {
+                            r - std::f32::consts::TAU
+                        } else {
+                            r
+                        };
+                    }
+                    GizmoMode::Scale => {
+                        let dist = |p: (f32, f32)| {
+                            ((p.0 - drag.seg.0 .0).powi(2) + (p.1 - drag.seg.0 .1).powi(2))
+                                .sqrt()
+                        };
+                        obj.scale[drag.axis] = (obj.scale[drag.axis]
+                            + (dist(to) - dist(from)) * 0.005)
+                            .clamp(0.1, 3.0);
+                    }
+                }
+                self.dirty = true;
+                self.autosave_pending = true;
+                return;
+            }
+            self.orbit(to.0 - from.0, to.1 - from.1);
+        } else {
+            self.sculpt_at(to.0, to.1);
         }
     }
 }
@@ -846,6 +1029,9 @@ fn ui(
     brush: &mut Brush,
     brush_radius: &mut f32,
     brush_strength: &mut f32,
+    slot: &mut usize,
+    gizmo_mode: &mut GizmoMode,
+    gizmo: Option<[((f32, f32), (f32, f32)); 3]>,
     status: &mut String,
 ) -> bool {
     let mut changed = false;
@@ -883,26 +1069,31 @@ fn ui(
                     Err(e) => *status = format!("Impor gagal: {e}"),
                 }
             }
+            ui.label("Slot:");
+            for n in 1..=3 {
+                ui.selectable_value(slot, n, n.to_string());
+            }
             if ui.button("Simpan").clicked() {
-                *status =
-                    match write_file("taliat3d-project.txt", &taliat3d_core::save_project(scene))
-                    {
-                        Ok(p) => format!("Proyek tersimpan: {}", p.display()),
-                        Err(e) => format!("Simpan gagal: {e}"),
-                    };
+                *status = match write_file(
+                    &project_file_name(*slot),
+                    &taliat3d_core::save_project(scene),
+                ) {
+                    Ok(p) => format!("Slot {} tersimpan: {}", slot, p.display()),
+                    Err(e) => format!("Simpan slot {} gagal: {e}", slot),
+                };
             }
             if ui.button("Buka").clicked() {
-                match read_file("taliat3d-project.txt") {
+                match read_file(&project_file_name(*slot)) {
                     Ok((path, text)) => match taliat3d_core::load_project(&text) {
                         Ok(loaded) => {
                             history.push(scene);
                             *scene = loaded;
                             changed = true;
-                            *status = format!("Proyek dibuka: {}", path.display());
+                            *status = format!("Slot {} dibuka: {}", slot, path.display());
                         }
                         Err(e) => *status = format!("File proyek rusak: {e}"),
                     },
-                    Err(e) => *status = format!("Buka gagal: {e}"),
+                    Err(e) => *status = format!("Buka slot {} gagal: {e}", slot),
                 }
             }
         });
@@ -944,6 +1135,20 @@ fn ui(
                 history.push(scene);
                 scene.delete_active();
                 changed = true;
+            }
+            if ui.button("Subdivide").clicked() {
+                // History core tidak punya pop: snapshot dulu, push hanya
+                // bila berhasil agar Err tidak meninggalkan undo kosong.
+                let before = scene.clone();
+                match scene.subdivide_active() {
+                    Ok(total_vertices) => {
+                        history.push(&before);
+                        changed = true; // rebuild buffer + autosave draft
+                        *status =
+                            format!("Subdivide selesai: sekarang {total_vertices} vertex.");
+                    }
+                    Err(e) => *status = e,
+                }
             }
         });
         // Daftar objek: tap nama untuk menjadikannya aktif.
@@ -989,11 +1194,19 @@ fn ui(
                     ui.selectable_value(brush, Brush::Grab, "Grab");
                     ui.selectable_value(brush, Brush::Inflate, "Inflate");
                     ui.selectable_value(brush, Brush::Flatten, "Flatten");
+                    ui.selectable_value(brush, Brush::Crease, "Crease");
                 });
                 ui.add(egui::Slider::new(brush_radius, 0.05..=1.2).text("Ukuran brush"));
                 ui.add(egui::Slider::new(brush_strength, 0.02..=1.0).text("Kekuatan"));
             }
             Mode::Object => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Gizmo:");
+                    ui.selectable_value(gizmo_mode, GizmoMode::Move, "Geser");
+                    ui.selectable_value(gizmo_mode, GizmoMode::Rotate, "Putar");
+                    ui.selectable_value(gizmo_mode, GizmoMode::Scale, "Skala");
+                    ui.label("seret panah sumbu di viewport");
+                });
                 // Salin nilai dulu: history.push harus sebelum scene berubah.
                 let obj = &scene.objects[scene.active];
                 let (mut pos, mut rot_deg, mut scale) = (
@@ -1043,6 +1256,36 @@ fn ui(
             }
         }
     });
+    if let Some(segments) = gizmo {
+        // Segmen dalam piksel fisik; painter egui memakai points.
+        let ppp = ctx.pixels_per_point();
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("gizmo"),
+        ));
+        let colors = [
+            egui::Color32::from_rgb(230, 64, 64),  // X merah
+            egui::Color32::from_rgb(77, 230, 77),  // Y hijau
+            egui::Color32::from_rgb(77, 115, 242), // Z biru
+        ];
+        for (&(a, b), color) in segments.iter().zip(colors) {
+            let a = egui::pos2(a.0 / ppp, a.1 / ppp);
+            let b = egui::pos2(b.0 / ppp, b.1 / ppp);
+            let dir = (b - a).normalized();
+            let perp = egui::vec2(-dir.y, dir.x);
+            painter.line_segment([a, b], egui::Stroke::new(3.0_f32, color));
+            // Kepala panah: dua garis pendek dari ujung.
+            for side in [1.0, -1.0] {
+                painter.line_segment(
+                    [b, b - dir * 14.0 + perp * 7.0 * side],
+                    egui::Stroke::new(3.0_f32, color),
+                );
+            }
+            painter.circle_filled(b, 5.0, color);
+        }
+        let c = segments[0].0;
+        painter.circle_filled(egui::pos2(c.0 / ppp, c.1 / ppp), 5.0, egui::Color32::WHITE);
+    }
     changed
 }
 
@@ -1056,6 +1299,8 @@ impl App {
             brush,
             brush_radius,
             brush_strength,
+            slot,
+            gizmo_mode,
             status,
             dirty,
             yaw,
@@ -1071,6 +1316,17 @@ impl App {
             *dirty = false;
         }
 
+        let vp = view_projection(*yaw, *pitch, *distance, gfx.config.width, gfx.config.height);
+        let gizmo = if *mode == Mode::Object {
+            gizmo_segments(
+                vp,
+                scene.objects[scene.active].position,
+                gfx.config.width,
+                gfx.config.height,
+            )
+        } else {
+            None
+        };
         let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
         let full_output = gfx.egui_ctx.run(raw_input, |ctx| {
             if ui(
@@ -1081,6 +1337,9 @@ impl App {
                 brush,
                 brush_radius,
                 brush_strength,
+                slot,
+                gizmo_mode,
+                gizmo,
                 status,
             ) {
                 *dirty = true;
@@ -1130,17 +1389,7 @@ impl App {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        // Uniform kamera + objek.
-        let aspect = gfx.config.width.max(1) as f32 / gfx.config.height.max(1) as f32;
-        let eye = [
-            *distance * pitch.cos() * yaw.sin(),
-            *distance * pitch.sin(),
-            *distance * pitch.cos() * yaw.cos(),
-        ];
-        let vp = mul(
-            perspective(50f32.to_radians(), aspect, 0.05, 100.0),
-            look_at(eye, [0.0; 3], [0.0, 1.0, 0.0]),
-        );
+        // Uniform kamera + objek (vp dihitung sebelum UI untuk gizmo).
         gfx.queue.write_buffer(
             &gfx.grid_uniform,
             0,
@@ -1243,6 +1492,7 @@ impl ApplicationHandler for App {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         // Simpan draft sebelum surface dibuang: scene selamat dari recreate.
         self.end_stroke();
+        self.end_gizmo_drag();
         self.autosave_pending = true;
         self.flush_autosave(true);
         // Surface Android tidak valid setelah suspend; buat ulang saat resume.
@@ -1283,8 +1533,13 @@ impl ApplicationHandler for App {
                                 // lalu tahan sculpt sampai semua jari lepas.
                                 self.multitouch = true;
                                 self.end_stroke();
+                                self.end_gizmo_drag();
                             } else if !self.multitouch && self.mode == Mode::Sculpt {
                                 self.sculpt_at(pos.0, pos.1);
+                            } else if !self.multitouch {
+                                // Mode Objek: mengenai panah = drag gizmo,
+                                // jauh dari panah = orbit seperti biasa.
+                                self.start_gizmo_drag(pos);
                             }
                             self.pinch_distance = None;
                         }
@@ -1325,6 +1580,7 @@ impl ApplicationHandler for App {
                         if self.touches.is_empty() {
                             self.multitouch = false;
                             self.end_stroke();
+                            self.end_gizmo_drag();
                         }
                     }
                 }
@@ -1338,9 +1594,12 @@ impl ApplicationHandler for App {
                 if self.mouse_down && self.mode == Mode::Sculpt {
                     let (x, y) = self.mouse_pos;
                     self.sculpt_at(x, y);
+                } else if self.mouse_down {
+                    self.start_gizmo_drag(self.mouse_pos);
                 }
                 if !self.mouse_down {
                     self.end_stroke();
+                    self.end_gizmo_drag();
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -1428,6 +1687,47 @@ mod tests {
         for i in 0..3 {
             assert!((dir[i] - forward[i]).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn project_to_screen_center_and_behind_camera() {
+        assert_eq!(project_to_screen(IDENTITY, [0.0; 3], 800, 600), Some((400.0, 300.0)));
+        assert_eq!(project_to_screen(IDENTITY, [1.0, 1.0, 0.0], 800, 600), Some((800.0, 0.0)));
+        let persp = perspective(50f32.to_radians(), 800.0 / 600.0, 0.05, 100.0);
+        assert_eq!(project_to_screen(persp, [0.0, 0.0, -5.0], 800, 600), Some((400.0, 300.0)));
+        assert_eq!(project_to_screen(persp, [0.0, 0.0, 1.0], 800, 600), None);
+    }
+
+    #[test]
+    fn gizmo_segments_and_picking() {
+        let segs = gizmo_segments(IDENTITY, [0.0; 3], 800, 600).unwrap();
+        // X ke kanan, Y ke atas layar (y piksel mengecil), Z titik di pusat.
+        assert!((segs[0].1 .0 - (400.0 + GIZMO_LEN / 2.0 * 800.0)).abs() < 1e-4);
+        assert!(segs[1].1 .1 < 300.0 && (segs[1].1 .0 - 400.0).abs() < 1e-4);
+        assert_eq!(pick_gizmo_axis((700.0, 310.0), &segs, GIZMO_PICK_PX), Some(0));
+        assert_eq!(pick_gizmo_axis((410.0, 100.0), &segs, GIZMO_PICK_PX), Some(1));
+        assert_eq!(pick_gizmo_axis((0.0, 0.0), &segs, GIZMO_PICK_PX), None);
+        assert!((point_segment_distance((0.0, 3.0), (-4.0, 0.0), (4.0, 0.0)) - 3.0).abs() < 1e-6);
+        assert!((point_segment_distance((10.0, 0.0), (-4.0, 0.0), (4.0, 0.0)) - 6.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn screen_delta_along_axis() {
+        let seg = ((400.0, 300.0), (500.0, 300.0)); // 100 px = GIZMO_LEN dunia
+        let d = screen_delta_to_axis_world((400.0, 300.0), (450.0, 320.0), seg);
+        assert!((d - GIZMO_LEN / 2.0).abs() < 1e-6, "{d}");
+        // Drag tegak lurus sumbu tidak menggerakkan objek.
+        assert!(screen_delta_to_axis_world((400.0, 300.0), (400.0, 400.0), seg).abs() < 1e-6);
+        // Segmen degenerat (sumbu menghadap kamera) aman.
+        let dot = ((400.0, 300.0), (400.0, 300.0));
+        assert_eq!(screen_delta_to_axis_world((0.0, 0.0), (100.0, 0.0), dot), 0.0);
+    }
+
+    #[test]
+    fn project_slots_have_separate_files() {
+        assert_eq!(project_file_name(1), "taliat3d-project-1.txt");
+        assert_eq!(project_file_name(2), "taliat3d-project-2.txt");
+        assert_eq!(project_file_name(3), "taliat3d-project-3.txt");
     }
 
     #[test]
