@@ -280,6 +280,31 @@ struct Uniform {
     mvp: Mat4,
     model: Mat4,
     tint: [f32; 4],
+    // params: x ambient, y diffuse, z specular, w shininess.
+    params: [f32; 4],
+    // Posisi kamera dunia (untuk specular/fresnel); grid mengabaikannya.
+    camera: [f32; 4],
+}
+
+/// Tampilan material viewport (matcap sederhana lewat parameter shader,
+/// bukan tekstur matcap): Tanah Liat doff, Kulit hangat agak mengkilap,
+/// Logam dingin specular kuat.
+#[derive(Clone, Copy, PartialEq)]
+enum MaterialView {
+    Clay,
+    Skin,
+    Metal,
+}
+
+impl MaterialView {
+    /// (tint RGB, [ambient, diffuse, specular, shininess])
+    fn params(self) -> ([f32; 3], [f32; 4]) {
+        match self {
+            MaterialView::Clay => ([1.0, 1.0, 1.0], [0.35, 0.65, 0.05, 8.0]),
+            MaterialView::Skin => ([1.0, 0.93, 0.88], [0.45, 0.55, 0.25, 24.0]),
+            MaterialView::Metal => ([0.85, 0.9, 1.0], [0.18, 0.35, 1.2, 64.0]),
+        }
+    }
 }
 
 struct ObjectBuffers {
@@ -315,29 +340,37 @@ struct Gfx {
 }
 
 const SHADER: &str = r#"
-struct Uniform { mvp: mat4x4<f32>, model: mat4x4<f32>, tint: vec4<f32> }
+struct Uniform { mvp: mat4x4<f32>, model: mat4x4<f32>, tint: vec4<f32>, params: vec4<f32>, camera: vec4<f32> }
 @group(0) @binding(0) var<uniform> u: Uniform;
 struct VsIn { @location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec3<f32> }
-struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) normal: vec3<f32>, @location(1) color: vec3<f32> }
+struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) normal: vec3<f32>, @location(1) color: vec3<f32>, @location(2) world: vec3<f32> }
 @vertex fn vs_mesh(in: VsIn) -> VsOut {
     var out: VsOut;
     out.clip = u.mvp * vec4<f32>(in.pos, 1.0);
     out.normal = mat3x3<f32>(u.model[0].xyz, u.model[1].xyz, u.model[2].xyz) * in.normal;
     out.color = in.color;
+    out.world = (u.model * vec4<f32>(in.pos, 1.0)).xyz;
     return out;
 }
 @fragment fn fs_mesh(in: VsOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
     let light = normalize(vec3<f32>(0.5, 0.8, 0.6));
+    let view = normalize(u.camera.xyz - in.world);
     let diffuse = max(dot(n, light), 0.0);
-    let shade = 0.35 + 0.65 * diffuse;
-    return vec4<f32>(in.color * u.tint.rgb * shade, 1.0);
+    // params: ambient, diffuse, specular, shininess (matcap sederhana).
+    let shade = u.params.x + u.params.y * diffuse;
+    let halfway = normalize(light + view);
+    let specular = u.params.z * pow(max(dot(n, halfway), 0.0), u.params.w);
+    let fresnel = pow(1.0 - max(dot(n, view), 0.0), 3.0) * u.params.z * 0.35;
+    let lit = in.color * u.tint.rgb * shade + vec3<f32>(specular + fresnel);
+    return vec4<f32>(lit, 1.0);
 }
 @vertex fn vs_line(in: VsIn) -> VsOut {
     var out: VsOut;
     out.clip = u.mvp * vec4<f32>(in.pos, 1.0);
     out.normal = vec3<f32>(0.0, 1.0, 0.0);
     out.color = in.color;
+    out.world = in.pos;
     return out;
 }
 @fragment fn fs_line(in: VsOut) -> @location(0) vec4<f32> {
@@ -375,6 +408,8 @@ fn make_uniform(
             mvp: IDENTITY,
             model: IDENTITY,
             tint: [1.0; 4],
+            params: [0.35, 0.65, 0.05, 8.0],
+            camera: [0.0, 0.0, 5.0, 1.0],
         }),
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
@@ -624,15 +659,16 @@ impl Gfx {
             })
         {
             for (buffers, obj) in self.objects.iter().zip(&scene.objects) {
-                let color = obj.color;
                 let vertices: Vec<GpuVertex> = obj
                     .mesh
                     .vertices
                     .iter()
                     .enumerate()
                     .map(|(i, v)| {
-                        // Vertex termask digelapkan supaya area terlindungi
-                        // kelihatan di viewport.
+                        // Warna cat per-vertex bila ada, selain itu warna
+                        // material objek; vertex termask digelapkan supaya
+                        // area terlindungi kelihatan di viewport.
+                        let color = obj.mesh.color_at(i, obj.color);
                         let shade = 1.0 - 0.7 * obj.mesh.mask_at(i);
                         GpuVertex {
                             position: v.position,
@@ -650,15 +686,16 @@ impl Gfx {
             .objects
             .iter()
             .map(|obj| {
-                let color = obj.color;
                 let vertices: Vec<GpuVertex> = obj
                     .mesh
                     .vertices
                     .iter()
                     .enumerate()
                     .map(|(i, v)| {
-                        // Vertex termask digelapkan supaya area terlindungi
-                        // kelihatan di viewport.
+                        // Warna cat per-vertex bila ada, selain itu warna
+                        // material objek; vertex termask digelapkan supaya
+                        // area terlindungi kelihatan di viewport.
+                        let color = obj.mesh.color_at(i, obj.color);
                         let shade = 1.0 - 0.7 * obj.mesh.mask_at(i);
                         GpuVertex {
                             position: v.position,
@@ -817,6 +854,7 @@ fn load_draft() -> Option<Scene> {
 enum Mode {
     Object,
     Sculpt,
+    Paint,
 }
 
 struct App {
@@ -829,6 +867,8 @@ struct App {
     brush_strength: f32,
     symmetry_x: bool,
     mask_mode: bool,
+    paint_color: Vec3,
+    material: MaterialView,
     slot: usize,
     gizmo_mode: GizmoMode,
     gizmo_drag: Option<GizmoDrag>,
@@ -871,6 +911,8 @@ impl Default for App {
             brush_strength: 0.35,
             symmetry_x: false,
             mask_mode: false,
+            paint_color: [0.85, 0.35, 0.35],
+            material: MaterialView::Clay,
             slot: 1,
             gizmo_mode: GizmoMode::Move,
             gizmo_drag: None,
@@ -949,6 +991,34 @@ impl App {
         let avg_scale = (obj.scale[0] + obj.scale[1] + obj.scale[2]) / 3.0;
         let radius = self.brush_radius / avg_scale.max(1e-6);
         let world_hit = taliat3d_core::transform_point(obj, hit);
+        if self.mode == Mode::Paint {
+            // Vertex paint: warna aktif dicampur ke vertex dalam radius
+            // brush; Symmetry X mencerminkan stroke-nya.
+            let (strength, color, base) =
+                (self.brush_strength, self.paint_color, obj.color);
+            if self.symmetry_x {
+                taliat3d_core::paint_color_mirrored_x(
+                    &mut self.scene.objects[active].mesh,
+                    hit,
+                    radius,
+                    strength,
+                    color,
+                    base,
+                );
+            } else {
+                taliat3d_core::paint_color(
+                    &mut self.scene.objects[active].mesh,
+                    hit,
+                    radius,
+                    strength,
+                    color,
+                    base,
+                );
+            }
+            self.grab_prev_world = Some(world_hit);
+            self.dirty = true;
+            return;
+        }
         if self.mask_mode {
             // Mode Mask: usapan menandai vertex terlindungi, bukan
             // mengubah bentuk. Symmetry X ikut mencerminkan mask.
@@ -1130,6 +1200,8 @@ fn ui(
     brush_strength: &mut f32,
     symmetry_x: &mut bool,
     mask_mode: &mut bool,
+    paint_color: &mut Vec3,
+    material: &mut MaterialView,
     slot: &mut usize,
     gizmo_mode: &mut GizmoMode,
     gizmo: Option<[((f32, f32), (f32, f32)); 3]>,
@@ -1152,6 +1224,7 @@ fn ui(
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(mode, Mode::Object, "Objek");
             ui.selectable_value(mode, Mode::Sculpt, "Sculpt");
+            ui.selectable_value(mode, Mode::Paint, "Paint");
             ui.separator();
             if ui.button("Undo").clicked() {
                 if history.undo(scene) {
@@ -1259,6 +1332,16 @@ fn ui(
                 scene.add_torus();
                 changed = true;
             }
+            if ui.button("+ Karakter").clicked() {
+                history.push(scene);
+                scene.add_character();
+                // Karakter simetris: Symmetry X langsung menyala.
+                *symmetry_x = true;
+                *mode = Mode::Sculpt;
+                changed = true;
+                *status =
+                    "Template karakter: Kepala aktif, Symmetry X menyala. Sculpt!".into();
+            }
         });
         // Baris aksi objek terpisah dari primitive supaya tidak overflow.
         ui.horizontal_wrapped(|ui| {
@@ -1271,7 +1354,7 @@ fn ui(
                 scene.delete_active();
                 changed = true;
             }
-            if ui.button("Subdivide").clicked() {
+            if ui.button("Detail+").clicked() {
                 // History core tidak punya pop: snapshot dulu, push hanya
                 // bila berhasil agar Err tidak meninggalkan undo kosong.
                 let before = scene.clone();
@@ -1280,7 +1363,19 @@ fn ui(
                         history.push(&before);
                         changed = true; // rebuild buffer + autosave draft
                         *status =
-                            format!("Subdivide selesai: sekarang {total_vertices} vertex.");
+                            format!("Detail+ selesai: sekarang {total_vertices} vertex.");
+                    }
+                    Err(e) => *status = e,
+                }
+            }
+            if ui.button("Detail-").clicked() {
+                let before = scene.clone();
+                match scene.decimate_active() {
+                    Ok(total_vertices) => {
+                        history.push(&before);
+                        changed = true;
+                        *status =
+                            format!("Detail- selesai: sekarang {total_vertices} vertex.");
                     }
                     Err(e) => *status = e,
                 }
@@ -1339,6 +1434,12 @@ fn ui(
         });
         // Daftar objek: tap nama untuk menjadikannya aktif.
         ui.horizontal_wrapped(|ui| {
+            let active_vertices = scene.objects[scene.active].mesh.vertices.len();
+            let total_vertices: usize =
+                scene.objects.iter().map(|o| o.mesh.vertices.len()).sum();
+            ui.label(format!("Vertex: {active_vertices} (total {total_vertices})"));
+        });
+        ui.horizontal_wrapped(|ui| {
             ui.label("Objek:");
             for i in 0..scene.objects.len() {
                 let name = scene.objects[i].name.clone();
@@ -1348,7 +1449,15 @@ fn ui(
                 }
             }
         });
-        // Warna material objek aktif: preset sekali tap.
+        // Tampilan material viewport (matcap sederhana).
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Tampilan:");
+            ui.selectable_value(material, MaterialView::Clay, "Tanah Liat");
+            ui.selectable_value(material, MaterialView::Skin, "Kulit");
+            ui.selectable_value(material, MaterialView::Metal, "Logam");
+        });
+        // Warna material objek aktif: preset sekali tap. Di mode Paint,
+        // preset/picker memilih warna cat, bukan warna material.
         ui.horizontal_wrapped(|ui| {
             ui.label("Warna:");
             for (name, rgb) in taliat3d_core::COLOR_PRESETS {
@@ -1357,7 +1466,11 @@ fn ui(
                     (rgb[1] * 255.0) as u8,
                     (rgb[2] * 255.0) as u8,
                 );
-                let selected = scene.objects[scene.active].color == rgb;
+                let selected = if *mode == Mode::Paint {
+                    *paint_color == rgb
+                } else {
+                    scene.objects[scene.active].color == rgb
+                };
                 // Swatch 40x40 tanpa teks: 6 preset + picker muat satu
                 // baris di 360dp (nama tetap ada sebagai tooltip).
                 let button = egui::Button::new("").fill(fill).min_size(egui::vec2(40.0, 40.0));
@@ -1367,15 +1480,23 @@ fn ui(
                     button
                 };
                 if ui.add(button).on_hover_text(name).clicked() && !selected {
-                    history.push(scene);
-                    scene.active_mut().color = rgb;
-                    changed = true;
+                    if *mode == Mode::Paint {
+                        *paint_color = rgb;
+                    } else {
+                        history.push(scene);
+                        scene.active_mut().color = rgb;
+                        changed = true;
+                    }
                 }
             }
             // Warna bebas: picker egui. Tanpa push history (berubah tiap
             // frame saat menyeret); cukup rebuild + autosave ter-throttle.
             ui.label("Bebas:");
-            let rgb = scene.objects[scene.active].color;
+            let rgb = if *mode == Mode::Paint {
+                *paint_color
+            } else {
+                scene.objects[scene.active].color
+            };
             let mut color = egui::Color32::from_rgb(
                 (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
                 (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -1388,12 +1509,17 @@ fn ui(
             )
             .changed()
             {
-                scene.active_mut().color = [
+                let picked = [
                     color.r() as f32 / 255.0,
                     color.g() as f32 / 255.0,
                     color.b() as f32 / 255.0,
                 ];
-                changed = true;
+                if *mode == Mode::Paint {
+                    *paint_color = picked;
+                } else {
+                    scene.active_mut().color = picked;
+                    changed = true;
+                }
             }
         });
 
@@ -1453,6 +1579,15 @@ fn ui(
                 ui.spacing_mut().slider_width = (ui.available_width() - 150.0).max(100.0);
                 ui.add(egui::Slider::new(brush_radius, 0.05..=1.2).text("Ukuran brush"));
                 ui.add(egui::Slider::new(brush_strength, 0.02..=1.0).text("Kekuatan"));
+            }
+            Mode::Paint => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(symmetry_x, "Symmetry X");
+                    ui.label("usap permukaan untuk mewarnai; warna dari baris Warna");
+                });
+                ui.spacing_mut().slider_width = (ui.available_width() - 150.0).max(100.0);
+                ui.add(egui::Slider::new(brush_radius, 0.05..=1.2).text("Ukuran brush"));
+                ui.add(egui::Slider::new(brush_strength, 0.02..=1.0).text("Kekuatan cat"));
             }
             Mode::Object => {
                 ui.horizontal_wrapped(|ui| {
@@ -1594,6 +1729,8 @@ impl App {
             brush_strength,
             symmetry_x,
             mask_mode,
+            paint_color,
+            material,
             slot,
             gizmo_mode,
             gizmo_axis,
@@ -1645,6 +1782,8 @@ impl App {
                 brush_strength,
                 symmetry_x,
                 mask_mode,
+                paint_color,
+                material,
                 slot,
                 gizmo_mode,
                 gizmo,
@@ -1707,16 +1846,26 @@ impl App {
                 mvp: vp,
                 model: IDENTITY,
                 tint: [1.0; 4],
+                params: [0.35, 0.65, 0.05, 8.0],
+                camera: [0.0, 0.0, 5.0, 1.0],
             }),
         );
+        let eye = [
+            *distance * pitch.cos() * yaw.sin(),
+            *distance * pitch.sin(),
+            *distance * pitch.cos() * yaw.cos(),
+        ];
+        let (mat_tint, mat_params) = material.params();
         for (i, (obj, buffers)) in scene.objects.iter().zip(&gfx.objects).enumerate() {
             let model = model_matrix(obj);
-            // Objek aktif lebih terang.
-            let tint = if i == scene.active {
-                [1.25, 1.25, 1.25, 1.0]
-            } else {
-                [0.75, 0.75, 0.75, 1.0]
-            };
+            // Objek aktif lebih terang; tint material ikut dikalikan.
+            let bright = if i == scene.active { 1.25 } else { 0.75 };
+            let tint = [
+                mat_tint[0] * bright,
+                mat_tint[1] * bright,
+                mat_tint[2] * bright,
+                1.0,
+            ];
             gfx.queue.write_buffer(
                 &buffers.uniform,
                 0,
@@ -1724,6 +1873,8 @@ impl App {
                     mvp: mul(vp, model),
                     model,
                     tint,
+                    params: mat_params,
+                    camera: [eye[0], eye[1], eye[2], 1.0],
                 }),
             );
         }
@@ -1844,7 +1995,7 @@ impl ApplicationHandler for App {
                                 self.multitouch = true;
                                 self.end_stroke();
                                 self.end_gizmo_drag();
-                            } else if !self.multitouch && self.mode == Mode::Sculpt {
+                            } else if !self.multitouch && self.mode != Mode::Object {
                                 self.sculpt_at(pos.0, pos.1);
                             } else if !self.multitouch {
                                 // Mode Objek: mengenai panah = drag gizmo,
@@ -1901,7 +2052,7 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 self.mouse_down = state == ElementState::Pressed && !consumed;
-                if self.mouse_down && self.mode == Mode::Sculpt {
+                if self.mouse_down && self.mode != Mode::Object {
                     let (x, y) = self.mouse_pos;
                     self.sculpt_at(x, y);
                 } else if self.mouse_down {
@@ -2056,6 +2207,19 @@ mod tests {
         assert_eq!(project_file_name(1), "taliat3d-project-1.txt");
         assert_eq!(project_file_name(2), "taliat3d-project-2.txt");
         assert_eq!(project_file_name(3), "taliat3d-project-3.txt");
+    }
+
+    #[test]
+    fn material_views_have_distinct_params() {
+        let clay = MaterialView::Clay.params();
+        let skin = MaterialView::Skin.params();
+        let metal = MaterialView::Metal.params();
+        // Logam specular jauh lebih kuat & tajam dari tanah liat;
+        // kulit di tengah dengan tint hangat.
+        assert!(metal.1[2] > skin.1[2] && skin.1[2] > clay.1[2]);
+        assert!(metal.1[3] > skin.1[3] && skin.1[3] > clay.1[3]);
+        assert!(skin.0[0] > skin.0[2], "tint kulit harus hangat");
+        assert!(metal.0[2] > metal.0[0], "tint logam harus dingin");
     }
 
     #[test]
