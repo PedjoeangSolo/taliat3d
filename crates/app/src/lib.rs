@@ -855,6 +855,7 @@ enum Mode {
     Object,
     Sculpt,
     Paint,
+    Pose,
 }
 
 struct App {
@@ -875,6 +876,8 @@ struct App {
     // Sumbu gizmo terakhir disentuh: penanda highlight tetap tampil
     // sesudah drag selesai.
     gizmo_axis: Option<usize>,
+    // Tulang aktif di mode Pose.
+    active_bone: usize,
     status: String,
     dirty: bool,
     // kamera orbit
@@ -917,6 +920,7 @@ impl Default for App {
             gizmo_mode: GizmoMode::Move,
             gizmo_drag: None,
             gizmo_axis: None,
+            active_bone: 0,
             status: "Mode Sculpt: usap sphere untuk membentuk. Dua jari = orbit/zoom.".into(),
             dirty: true,
             yaw: 0.6,
@@ -1149,7 +1153,10 @@ impl App {
     }
 
     fn pointer_drag(&mut self, from: (f32, f32), to: (f32, f32)) {
-        if self.mode == Mode::Object {
+        if self.mode == Mode::Pose {
+            // Mode Pose: satu jari orbit, pose diatur slider panel.
+            self.orbit(to.0 - from.0, to.1 - from.1);
+        } else if self.mode == Mode::Object {
             if let Some(drag) = self.gizmo_drag {
                 let obj = self.scene.active_mut();
                 match self.gizmo_mode {
@@ -1207,6 +1214,8 @@ fn ui(
     gizmo: Option<[((f32, f32), (f32, f32)); 3]>,
     gizmo_rings: &[Option<Vec<(f32, f32)>>; 3],
     gizmo_axis: Option<usize>,
+    active_bone: &mut usize,
+    bone_segments: &[Option<((f32, f32), (f32, f32))>],
     status: &mut String,
 ) -> bool {
     let mut changed = false;
@@ -1225,6 +1234,7 @@ fn ui(
             ui.selectable_value(mode, Mode::Object, "Objek");
             ui.selectable_value(mode, Mode::Sculpt, "Sculpt");
             ui.selectable_value(mode, Mode::Paint, "Paint");
+            ui.selectable_value(mode, Mode::Pose, "Pose");
             ui.separator();
             if ui.button("Undo").clicked() {
                 if history.undo(scene) {
@@ -1340,7 +1350,7 @@ fn ui(
                 *mode = Mode::Sculpt;
                 changed = true;
                 *status =
-                    "Template karakter: Kepala aktif, Symmetry X menyala. Sculpt!".into();
+                    "Template karakter + rig: Kepala aktif, Symmetry X menyala. Sculpt, lalu Pose!".into();
             }
         });
         // Baris aksi objek terpisah dari primitive supaya tidak overflow.
@@ -1644,6 +1654,99 @@ fn ui(
                     changed = true;
                 }
             }
+            Mode::Pose => {
+                // Rigging sederhana: daftar tulang + slider rotasi
+                // tulang aktif. Tanpa rig, tawarkan Rig Otomatis.
+                if scene.rig.is_none() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Belum ada rig.");
+                        if ui.button("Rig Otomatis").clicked() {
+                            let before = scene.clone();
+                            if scene.rig_active_auto() {
+                                history.push(&before);
+                                *active_bone = 0;
+                                changed = true;
+                                *status =
+                                    "Rig Otomatis dibuat untuk objek aktif. Pilih tulang, putar slidernya.".into();
+                            } else {
+                                *status = "Rig Otomatis gagal: objek aktif kosong.".into();
+                            }
+                        }
+                    });
+                } else {
+                    let bone_count = scene.rig.as_ref().unwrap().bones.len();
+                    if *active_bone >= bone_count {
+                        *active_bone = 0;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Tulang:");
+                        for i in 0..bone_count {
+                            let name = scene.rig.as_ref().unwrap().bones[i].name.clone();
+                            if ui.selectable_label(i == *active_bone, name).clicked() {
+                                *active_bone = i;
+                            }
+                        }
+                    });
+                    let bone = *active_bone;
+                    let mut rot_deg = {
+                        let r = scene.rig.as_ref().unwrap().bones[bone].pose_rotation;
+                        [r[0].to_degrees(), r[1].to_degrees(), r[2].to_degrees()]
+                    };
+                    let mut drag_started = false;
+                    let mut edited = false;
+                    ui.horizontal(|ui| {
+                        ui.label("Putar°");
+                        for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                            let r = ui.add(
+                                egui::Slider::new(&mut rot_deg[i], -180.0..=180.0)
+                                    .text(*axis)
+                                    .show_value(false),
+                            );
+                            drag_started |= r.drag_started();
+                            edited |= r.changed();
+                        }
+                    });
+                    if drag_started {
+                        history.push(scene);
+                    }
+                    if edited {
+                        let rotation = [
+                            rot_deg[0].to_radians(),
+                            rot_deg[1].to_radians(),
+                            rot_deg[2].to_radians(),
+                        ];
+                        if scene.set_bone_pose(bone, rotation) {
+                            changed = true;
+                        } else {
+                            *status =
+                                "Pose gagal: rig tidak konsisten, buat Rig Otomatis lagi.".into();
+                        }
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Reset Pose").clicked() {
+                            let before = scene.clone();
+                            if scene.reset_pose() {
+                                history.push(&before);
+                                changed = true;
+                                *status = "Pose di-reset ke bind.".into();
+                            }
+                        }
+                        if ui.button("Rig Otomatis").clicked() {
+                            let before = scene.clone();
+                            if scene.rig_active_auto() {
+                                history.push(&before);
+                                *active_bone = 0;
+                                changed = true;
+                                *status =
+                                    "Rig Otomatis dibuat ulang untuk objek aktif.".into();
+                            } else {
+                                *status = "Rig Otomatis gagal: objek aktif kosong.".into();
+                            }
+                        }
+                        ui.label("satu jari orbit; garis kuning = tulang");
+                    });
+                }
+            }
         }
         // Inset aman gesture bar Android di bawah panel.
         ui.add_space(16.0);
@@ -1714,6 +1817,46 @@ fn ui(
         let c = segments[0].0;
         painter.circle_filled(egui::pos2(c.0 / ppp, c.1 / ppp), 5.0, egui::Color32::WHITE);
     }
+    if !bone_segments.is_empty() {
+        // Tulang mode Pose: garis kuning head->tail, tulang aktif
+        // putih lebih tebal + label namanya di head.
+        let ppp = ctx.pixels_per_point();
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("tulang"),
+        ));
+        for (i, segment) in bone_segments.iter().enumerate() {
+            let Some((a, b)) = segment else { continue };
+            let a = egui::pos2(a.0 / ppp, a.1 / ppp);
+            let b = egui::pos2(b.0 / ppp, b.1 / ppp);
+            let active = i == *active_bone;
+            if active {
+                painter.line_segment([a, b], egui::Stroke::new(7.0_f32, egui::Color32::WHITE));
+                if let Some(rig) = &scene.rig {
+                    if let Some(bone) = rig.bones.get(i) {
+                        painter.text(
+                            a + egui::vec2(0.0, -18.0),
+                            egui::Align2::CENTER_CENTER,
+                            &bone.name,
+                            egui::FontId::proportional(16.0),
+                            egui::Color32::WHITE,
+                        );
+                    }
+                }
+            }
+            let color = if active {
+                egui::Color32::from_rgb(255, 190, 40)
+            } else {
+                egui::Color32::from_rgb(230, 200, 90)
+            };
+            painter.line_segment(
+                [a, b],
+                egui::Stroke::new(if active { 4.0_f32 } else { 2.5_f32 }, color),
+            );
+            painter.circle_filled(a, if active { 6.0 } else { 4.0 }, color);
+            painter.circle_filled(b, 3.5, color);
+        }
+    }
     changed
 }
 
@@ -1734,6 +1877,7 @@ impl App {
             slot,
             gizmo_mode,
             gizmo_axis,
+            active_bone,
             status,
             dirty,
             yaw,
@@ -1770,6 +1914,25 @@ impl App {
             } else {
                 [None, None, None]
             };
+        // Segmen tulang ter-pose untuk digambar di mode Pose.
+        let bone_segments: Vec<Option<((f32, f32), (f32, f32))>> =
+            if *mode == Mode::Pose {
+                match &scene.rig {
+                    Some(rig) => rig
+                        .posed_segments()
+                        .iter()
+                        .map(|&(head, tail)| {
+                            Some((
+                                project_to_screen(vp, head, gfx.config.width, gfx.config.height)?,
+                                project_to_screen(vp, tail, gfx.config.width, gfx.config.height)?,
+                            ))
+                        })
+                        .collect(),
+                    None => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
         let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
         let full_output = gfx.egui_ctx.run(raw_input, |ctx| {
             if ui(
@@ -1789,6 +1952,8 @@ impl App {
                 gizmo,
                 &gizmo_rings,
                 *gizmo_axis,
+                active_bone,
+                &bone_segments,
                 status,
             ) {
                 *dirty = true;
@@ -1995,9 +2160,11 @@ impl ApplicationHandler for App {
                                 self.multitouch = true;
                                 self.end_stroke();
                                 self.end_gizmo_drag();
-                            } else if !self.multitouch && self.mode != Mode::Object {
+                            } else if !self.multitouch
+                                && matches!(self.mode, Mode::Sculpt | Mode::Paint)
+                            {
                                 self.sculpt_at(pos.0, pos.1);
-                            } else if !self.multitouch {
+                            } else if !self.multitouch && self.mode == Mode::Object {
                                 // Mode Objek: mengenai panah = drag gizmo,
                                 // jauh dari panah = orbit seperti biasa.
                                 self.start_gizmo_drag(pos);
@@ -2052,10 +2219,10 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 self.mouse_down = state == ElementState::Pressed && !consumed;
-                if self.mouse_down && self.mode != Mode::Object {
+                if self.mouse_down && matches!(self.mode, Mode::Sculpt | Mode::Paint) {
                     let (x, y) = self.mouse_pos;
                     self.sculpt_at(x, y);
-                } else if self.mouse_down {
+                } else if self.mouse_down && self.mode == Mode::Object {
                     self.start_gizmo_drag(self.mouse_pos);
                 }
                 if !self.mouse_down {
