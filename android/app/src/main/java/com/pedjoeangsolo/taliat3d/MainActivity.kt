@@ -13,8 +13,11 @@ import java.io.File
  * Lapisan Kotlin tipis di atas aplikasi Rust/egui yang sama (v1.3).
  *
  * Tugasnya hanya satu: membuka pemilih file native Android (SAF
- * OpenDocument) saat Rust meminta lewat file penanda, lalu menyalin
- * file pilihan ke folder internal aplikasi supaya Rust bisa membacanya.
+ * OpenMultipleDocuments) saat Rust meminta lewat file penanda, lalu
+ * menyalin file pilihan ke folder internal aplikasi supaya Rust bisa
+ * membacanya. Pengguna memilih 1 file .obj + gambar tekstur
+ * pendampingnya (.png/.jpg) sekaligus, atau gambar saja untuk
+ * dipasang ke objek aktif.
  * Core, UI, dan rendering tetap Rust; tidak ada yang dibongkar.
  *
  * Protokol penanda di filesDir/Taliat3D (folder yang sama dengan
@@ -31,14 +34,14 @@ class MainActivity : GameActivity() {
     private var pickerOpen = false
 
     // SAF tidak mengenal ekstensi .obj secara andal, jadi terima semua
-    // tipe; Rust yang memvalidasi isi OBJ-nya.
+    // tipe; Rust yang memvalidasi isi file-nya.
     private val pickObj =
-        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
             pickerOpen = false
-            if (uri == null) {
+            if (uris.isEmpty()) {
                 writeMarker("impor-batal.txt", "batal")
             } else {
-                copyPickedFile(uri)
+                copyPickedFiles(uris)
             }
         }
 
@@ -74,26 +77,61 @@ class MainActivity : GameActivity() {
         }
     }
 
-    private fun copyPickedFile(uri: Uri) {
+    private fun copyPickedFiles(uris: List<Uri>) {
         try {
             val dir = bridgeDir()
-            val tmp = File(dir, "impor-terpilih.obj.tmp")
-            val input = contentResolver.openInputStream(uri)
-                ?: throw IllegalStateException("stream kosong")
-            input.use { stream ->
-                tmp.outputStream().use { output -> stream.copyTo(output) }
+            val textureDir = File(dir, "tekstur").apply {
+                deleteRecursively()
+                mkdirs()
             }
-            val target = File(dir, "impor-terpilih.obj")
-            if (target.exists()) target.delete()
-            if (!tmp.renameTo(target)) {
-                tmp.copyTo(target, overwrite = true)
-                tmp.delete()
+            var objName = ""
+            val textureNames = mutableListOf<String>()
+            for (uri in uris) {
+                val name = displayName(uri)
+                val lower = name.lowercase()
+                val isImage = lower.endsWith(".png") || lower.endsWith(".jpg") ||
+                    lower.endsWith(".jpeg")
+                when {
+                    isImage -> {
+                        val safe = safeFileName(name)
+                        copyTo(uri, File(textureDir, safe))
+                        textureNames.add(safe)
+                    }
+                    objName.isEmpty() -> {
+                        copyTo(uri, File(dir, "impor-terpilih.obj"))
+                        objName = name
+                    }
+                    // File non-gambar kedua dan seterusnya diabaikan:
+                    // satu impor = satu OBJ + tekstur pendampingnya.
+                }
             }
-            // Nama asli ditulis terakhir: itu penanda "selesai" untuk Rust.
-            writeMarker("impor-terpilih.nama", displayName(uri))
+            // Manifest ditulis terakhir: itu penanda "selesai" untuk Rust.
+            val manifest = (listOf(objName) + textureNames).joinToString("\n")
+            writeMarker("impor-terpilih.nama", manifest)
         } catch (_: Exception) {
             writeMarker("impor-batal.txt", "gagal")
         }
+    }
+
+    private fun copyTo(uri: Uri, target: File) {
+        val tmp = File(target.parentFile, target.name + ".tmp")
+        val input = contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("stream kosong")
+        input.use { stream ->
+            tmp.outputStream().use { output -> stream.copyTo(output) }
+        }
+        if (target.exists()) target.delete()
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
+    }
+
+    /** Nama file aman untuk folder jembatan: tanpa pemisah path. */
+    private fun safeFileName(name: String): String {
+        val base = name.substringAfterLast('/').substringAfterLast('\\')
+        val cleaned = base.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        return cleaned.ifEmpty { "tekstur.png" }
     }
 
     private fun displayName(uri: Uri): String {
