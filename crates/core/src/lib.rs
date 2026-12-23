@@ -448,12 +448,175 @@ impl Axis {
     }
 }
 
+
+/// Satu tulang rig sederhana. `head`/`tail` adalah posisi istirahat
+/// (bind pose) di ruang dunia scene, `parent` indeks tulang induk
+/// (selalu lebih kecil dari indeks tulang ini), dan `pose_rotation`
+/// rotasi Euler XYZ radian terhadap `head` untuk pose saat ini.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bone {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub head: Vec3,
+    pub tail: Vec3,
+    pub pose_rotation: Vec3,
+}
+
+impl Bone {
+    fn new(name: &str, parent: Option<usize>, head: Vec3, tail: Vec3) -> Self {
+        Self {
+            name: name.into(),
+            parent,
+            head,
+            tail,
+            pose_rotation: [0.0; 3],
+        }
+    }
+}
+
+/// Ikatan skinning satu objek: posisi bind tiap vertex di ruang dunia
+/// plus bobot dua tulang terdekat (jumlah bobot = 1). Pose selalu
+/// dihitung dari `bind_positions`, jadi Reset Pose mengembalikan mesh
+/// persis ke bentuk saat rig dibuat/diikat ulang.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkinBinding {
+    pub object: usize,
+    pub bind_positions: Vec<Vec3>,
+    pub weights: Vec<[(usize, f32); 2]>,
+}
+
+/// Skeleton scene: daftar tulang + ikatan skinning objek-objek yang
+/// terikat. Objek tanpa binding tidak ikut ter-pose.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Skeleton {
+    pub bones: Vec<Bone>,
+    pub bindings: Vec<SkinBinding>,
+}
+
+/// Jarak titik ke segmen garis head-tail tulang.
+fn distance_to_segment(point: Vec3, head: Vec3, tail: Vec3) -> f32 {
+    let axis = sub(tail, head);
+    let len2 = dot(axis, axis);
+    let t = if len2 <= 0.0 {
+        0.0
+    } else {
+        (dot(sub(point, head), axis) / len2).clamp(0.0, 1.0)
+    };
+    length(sub(point, add(head, scale_vec(axis, t))))
+}
+
+impl Skeleton {
+    /// Skeleton template karakter, proporsional dengan susunan objek
+    /// `Scene::add_character` (kepala di y~1,55, kaki sampai y~-1,22).
+    pub fn character() -> Self {
+        let bones = vec![
+            Bone::new("Pinggul", None, [0.0, 0.0, 0.0], [0.0, 0.45, 0.0]),
+            Bone::new("Dada", Some(0), [0.0, 0.45, 0.0], [0.0, 1.05, 0.0]),
+            Bone::new("Kepala", Some(1), [0.0, 1.05, 0.0], [0.0, 2.0, 0.0]),
+            Bone::new("Lengan Atas Kiri", Some(1), [-0.5, 0.95, 0.0], [-0.92, 0.48, 0.0]),
+            Bone::new("Lengan Bawah Kiri", Some(3), [-0.92, 0.48, 0.0], [-1.12, 0.0, 0.0]),
+            Bone::new("Lengan Atas Kanan", Some(1), [0.5, 0.95, 0.0], [0.92, 0.48, 0.0]),
+            Bone::new("Lengan Bawah Kanan", Some(5), [0.92, 0.48, 0.0], [1.12, 0.0, 0.0]),
+            Bone::new("Paha Kiri", Some(0), [-0.3, -0.05, 0.0], [-0.3, -0.72, 0.0]),
+            Bone::new("Betis Kiri", Some(7), [-0.3, -0.72, 0.0], [-0.3, -1.22, 0.0]),
+            Bone::new("Paha Kanan", Some(0), [0.3, -0.05, 0.0], [0.3, -0.72, 0.0]),
+            Bone::new("Betis Kanan", Some(9), [0.3, -0.72, 0.0], [0.3, -1.22, 0.0]),
+        ];
+        Self { bones, bindings: Vec::new() }
+    }
+
+    /// Skeleton proporsional bounding box dunia (untuk Rig Otomatis
+    /// pada objek apa pun): tulang karakter yang sama, diskalakan ke
+    /// kotak min..max dengan sumbu tegak Y.
+    pub fn from_bounds(min: Vec3, max: Vec3) -> Self {
+        let cx = (min[0] + max[0]) * 0.5;
+        let cz = (min[2] + max[2]) * 0.5;
+        let h = (max[1] - min[1]).max(0.01);
+        let w = (max[0] - min[0]).max(h * 0.35);
+        let y = |f: f32| min[1] + h * f;
+        let bones = vec![
+            Bone::new("Pinggul", None, [cx, y(0.45), cz], [cx, y(0.58), cz]),
+            Bone::new("Dada", Some(0), [cx, y(0.58), cz], [cx, y(0.78), cz]),
+            Bone::new("Kepala", Some(1), [cx, y(0.78), cz], [cx, y(1.0), cz]),
+            Bone::new("Lengan Atas Kiri", Some(1), [cx - w * 0.22, y(0.74), cz], [cx - w * 0.42, y(0.56), cz]),
+            Bone::new("Lengan Bawah Kiri", Some(3), [cx - w * 0.42, y(0.56), cz], [cx - w * 0.48, y(0.38), cz]),
+            Bone::new("Lengan Atas Kanan", Some(1), [cx + w * 0.22, y(0.74), cz], [cx + w * 0.42, y(0.56), cz]),
+            Bone::new("Lengan Bawah Kanan", Some(5), [cx + w * 0.42, y(0.56), cz], [cx + w * 0.48, y(0.38), cz]),
+            Bone::new("Paha Kiri", Some(0), [cx - w * 0.12, y(0.45), cz], [cx - w * 0.12, y(0.24), cz]),
+            Bone::new("Betis Kiri", Some(7), [cx - w * 0.12, y(0.24), cz], [cx - w * 0.12, y(0.02), cz]),
+            Bone::new("Paha Kanan", Some(0), [cx + w * 0.12, y(0.45), cz], [cx + w * 0.12, y(0.24), cz]),
+            Bone::new("Betis Kanan", Some(9), [cx + w * 0.12, y(0.24), cz], [cx + w * 0.12, y(0.02), cz]),
+        ];
+        Self { bones, bindings: Vec::new() }
+    }
+
+    /// Bobot skinning otomatis untuk satu titik dunia: dua tulang
+    /// terdekat ke segmennya, bobot 1/(jarak^2+eps) ternormalisasi.
+    pub fn weights_for(&self, point: Vec3) -> [(usize, f32); 2] {
+        if self.bones.is_empty() {
+            return [(0, 1.0), (0, 0.0)];
+        }
+        let mut ranked: Vec<(usize, f32)> = self
+            .bones
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (i, distance_to_segment(point, b.head, b.tail)))
+            .collect();
+        ranked.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        let inv = |d: f32| 1.0 / (d * d + 0.0001);
+        let first = inv(ranked[0].1);
+        if ranked.len() == 1 {
+            return [(ranked[0].0, 1.0), (ranked[0].0, 0.0)];
+        }
+        let second = inv(ranked[1].1);
+        let total = first + second;
+        [(ranked[0].0, first / total), (ranked[1].0, second / total)]
+    }
+
+    /// Terapkan rantai rotasi pose tulang `bone` beserta leluhurnya
+    /// ke titik bind dunia. Rotasi tulang sendiri dulu (terhadap
+    /// head-nya), lalu induk, kakek, dst.
+    fn transform_by_bone(&self, bone: usize, point: Vec3) -> Vec3 {
+        let mut p = point;
+        let mut current = Some(bone);
+        while let Some(i) = current {
+            let b = &self.bones[i];
+            p = add(b.head, rotate(sub(p, b.head), b.pose_rotation));
+            current = b.parent;
+        }
+        p
+    }
+
+    /// Segmen tulang dalam pose saat ini (head ter-pose oleh leluhur,
+    /// tail oleh tulang itu sendiri + leluhur), untuk digambar UI.
+    pub fn posed_segments(&self) -> Vec<(Vec3, Vec3)> {
+        self.bones
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let head = match b.parent {
+                    Some(parent) => self.transform_by_bone(parent, b.head),
+                    None => b.head,
+                };
+                (head, self.transform_by_bone(i, b.tail))
+            })
+            .collect()
+    }
+
+    pub fn is_posed(&self) -> bool {
+        self.bones.iter().any(|b| b.pose_rotation != [0.0; 3])
+    }
+}
+
 /// Scene: daftar objek + indeks objek aktif. Selalu minimal satu objek
 /// lewat API ini (delete_active menolak menghapus yang terakhir).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scene {
     pub objects: Vec<Object>,
     pub active: usize,
+    /// Rig scene (skeleton + skinning), bila sudah dibuat lewat
+    /// template karakter atau Rig Otomatis.
+    pub rig: Option<Skeleton>,
 }
 
 impl Default for Scene {
@@ -468,6 +631,7 @@ impl Scene {
         Self {
             objects: vec![Object::new("Sphere".into(), uv_sphere(1.0, 48, 32))],
             active: 0,
+            rig: None,
         }
     }
 
@@ -576,6 +740,9 @@ impl Scene {
     /// jumlah objek yang ditambahkan (6). Symmetry X disarankan menyala
     /// (diatur pemanggil/UI).
     pub fn add_character(&mut self) -> usize {
+        // Rig lama di-reset dulu: mesh terikat lama kembali ke bind
+        // sebelum skeleton diganti skeleton karakter baru.
+        self.reset_pose();
         // (nama, mesh, posisi, rotasi, skala, warna)
         let skin = [0.92, 0.72, 0.58];
         let shirt = [0.35, 0.55, 0.85];
@@ -599,7 +766,185 @@ impl Scene {
             self.objects.push(obj);
         }
         self.active = first; // Kepala
+        // Template karakter langsung dapat rig + skinning otomatis
+        // untuk keenam bagiannya, siap mode Pose.
+        self.rig = Some(Skeleton::character());
+        let parts: Vec<usize> = (first..first + 6).collect();
+        self.bind_objects(&parts);
         6
+    }
+
+
+    /// Ikat objek-objek `indices` ke rig saat ini: posisi bind dunia
+    /// dicatat dan bobot skinning dihitung otomatis dari jarak ke
+    /// tulang. Binding lama untuk objek yang sama diganti.
+    fn bind_objects(&mut self, indices: &[usize]) {
+        let Some(rig) = &self.rig else { return };
+        let mut bindings: Vec<SkinBinding> = rig
+            .bindings
+            .iter()
+            .filter(|b| !indices.contains(&b.object))
+            .cloned()
+            .collect();
+        for &i in indices {
+            if i >= self.objects.len() {
+                continue;
+            }
+            let obj = &self.objects[i];
+            let bind_positions: Vec<Vec3> = obj
+                .mesh
+                .vertices
+                .iter()
+                .map(|v| transform_point(obj, v.position))
+                .collect();
+            let weights = bind_positions.iter().map(|&pos| rig.weights_for(pos)).collect();
+            bindings.push(SkinBinding { object: i, bind_positions, weights });
+        }
+        if let Some(rig) = &mut self.rig {
+            rig.bindings = bindings;
+        }
+    }
+
+    /// Rig Otomatis untuk objek aktif: skeleton proporsional bounding
+    /// box dunia objek aktif, lalu objek aktif diikat ke skeleton itu.
+    /// Rig lama (bila ada) di-reset posenya dulu supaya mesh terikat
+    /// lama kembali ke bind sebelum diganti. False bila tidak ada
+    /// objek aktif / mesh kosong.
+    pub fn rig_active_auto(&mut self) -> bool {
+        if self.active >= self.objects.len()
+            || self.objects[self.active].mesh.vertices.is_empty()
+        {
+            return false;
+        }
+        self.reset_pose();
+        let obj = &self.objects[self.active];
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for v in &obj.mesh.vertices {
+            let w = transform_point(obj, v.position);
+            for k in 0..3 {
+                min[k] = min[k].min(w[k]);
+                max[k] = max[k].max(w[k]);
+            }
+        }
+        self.rig = Some(Skeleton::from_bounds(min, max));
+        let active = self.active;
+        self.bind_objects(&[active]);
+        true
+    }
+
+    /// Terapkan pose saat ini ke semua objek terikat (CPU skinning
+    /// dari posisi bind, jadi tidak menumpuk). Normal dihitung ulang.
+    /// Err bila binding tidak konsisten (jumlah vertex berubah di
+    /// luar jalur yang mengikat ulang, mis. sculpt sesudah pose).
+    pub fn apply_pose(&mut self) -> Result<(), String> {
+        let Some(rig) = self.rig.clone() else {
+            return Ok(());
+        };
+        for binding in &rig.bindings {
+            let Some(obj) = self.objects.get(binding.object) else {
+                return Err("Rig tidak konsisten: objek terikat hilang.".into());
+            };
+            if binding.bind_positions.len() != obj.mesh.vertices.len()
+                || binding.weights.len() != obj.mesh.vertices.len()
+            {
+                return Err(
+                    "Rig tidak konsisten: jumlah vertex berubah. Buat Rig Otomatis lagi."
+                        .into(),
+                );
+            }
+        }
+        for binding in &rig.bindings {
+            let deformed: Vec<Vec3> = binding
+                .bind_positions
+                .iter()
+                .zip(&binding.weights)
+                .map(|(&bind, weights)| {
+                    let mut out = [0.0; 3];
+                    for &(bone, weight) in weights {
+                        if weight == 0.0 || bone >= rig.bones.len() {
+                            continue;
+                        }
+                        let p = rig.transform_by_bone(bone, bind);
+                        out = add(out, scale_vec(p, weight));
+                    }
+                    out
+                })
+                .collect();
+            let obj = &mut self.objects[binding.object];
+            for (vertex, world) in obj.mesh.vertices.iter_mut().zip(deformed) {
+                // Dunia -> lokal objek (kebalikan transform_point).
+                let local = rotate_inv(sub(world, obj.position), obj.rotation);
+                vertex.position = [
+                    local[0] * inv_scale_component(obj.scale[0]),
+                    local[1] * inv_scale_component(obj.scale[1]),
+                    local[2] * inv_scale_component(obj.scale[2]),
+                ];
+            }
+            obj.mesh.recompute_normals();
+        }
+        Ok(())
+    }
+
+    /// Atur rotasi pose satu tulang lalu terapkan skinning.
+    /// False bila tidak ada rig / indeks tulang di luar jangkauan.
+    pub fn set_bone_pose(&mut self, bone: usize, rotation: Vec3) -> bool {
+        let Some(rig) = &mut self.rig else { return false };
+        let Some(b) = rig.bones.get_mut(bone) else { return false };
+        if rotation.iter().any(|v| !v.is_finite()) {
+            return false;
+        }
+        b.pose_rotation = rotation;
+        self.apply_pose().is_ok()
+    }
+
+    /// Reset semua rotasi pose ke nol dan kembalikan mesh terikat
+    /// persis ke posisi bind. False bila tidak ada rig.
+    pub fn reset_pose(&mut self) -> bool {
+        let Some(rig) = &mut self.rig else { return false };
+        for bone in &mut rig.bones {
+            bone.pose_rotation = [0.0; 3];
+        }
+        self.apply_pose().is_ok()
+    }
+
+    /// Siapkan perubahan topologi objek aktif yang terikat rig:
+    /// pose di-reset dulu (mesh kembali ke bind) dan rotasi lama
+    /// disimpan untuk dipulihkan bila operasi gagal. Mengembalikan
+    /// rotasi tersimpan, atau None bila objek aktif tidak terikat.
+    fn prepare_topology_active(&mut self) -> Option<Vec<Vec3>> {
+        let bound = self.rig.as_ref().is_some_and(|rig| {
+            rig.bindings.iter().any(|b| b.object == self.active)
+        });
+        if !bound {
+            return None;
+        }
+        let saved: Vec<Vec3> = self
+            .rig
+            .as_ref()
+            .unwrap()
+            .bones
+            .iter()
+            .map(|b| b.pose_rotation)
+            .collect();
+        self.reset_pose();
+        Some(saved)
+    }
+
+    /// Selesai perubahan topologi: sukses = ikat ulang objek aktif
+    /// (bind baru dari bentuk sekarang, pose mulai dari nol);
+    /// gagal = pulihkan rotasi pose lama.
+    fn finish_topology_active(&mut self, saved: Option<Vec<Vec3>>, ok: bool) {
+        let Some(saved) = saved else { return };
+        if ok {
+            let active = self.active;
+            self.bind_objects(&[active]);
+        } else if let Some(rig) = &mut self.rig {
+            for (bone, rotation) in rig.bones.iter_mut().zip(saved) {
+                bone.pose_rotation = rotation;
+            }
+            let _ = self.apply_pose();
+        }
     }
 
     /// Detail- (decimation sederhana): gabungkan vertex yang jatuh di
@@ -610,6 +955,13 @@ impl Scene {
     /// hilang, jadi bisa di-undo. Ditolak tanpa mengubah mesh bila
     /// hasilnya tidak lebih kecil atau segitiga habis.
     pub fn decimate_active(&mut self) -> Result<usize, String> {
+        let saved_pose = self.prepare_topology_active();
+        let result = self.decimate_active_inner();
+        self.finish_topology_active(saved_pose, result.is_ok());
+        result
+    }
+
+    fn decimate_active_inner(&mut self) -> Result<usize, String> {
         if self.active >= self.objects.len() {
             return Err("Detail- ditolak: tidak ada objek aktif.".into());
         }
@@ -715,7 +1067,17 @@ impl Scene {
         if self.objects.len() <= 1 || self.active >= self.objects.len() {
             return;
         }
-        self.objects.remove(self.active);
+        let removed = self.active;
+        self.objects.remove(removed);
+        // Binding objek yang dihapus dibuang, indeks sesudahnya geser.
+        if let Some(rig) = &mut self.rig {
+            rig.bindings.retain(|b| b.object != removed);
+            for binding in &mut rig.bindings {
+                if binding.object > removed {
+                    binding.object -= 1;
+                }
+            }
+        }
         if self.active >= self.objects.len() {
             self.active = self.objects.len() - 1;
         }
@@ -738,6 +1100,13 @@ impl Scene {
     /// Mengembalikan total jumlah vertex sesudah subdivisi. Bila hasil
     /// melebihi MAX_SUBDIVIDE_VERTICES, ditolak tanpa mengubah mesh.
     pub fn subdivide_active(&mut self) -> Result<usize, String> {
+        let saved_pose = self.prepare_topology_active();
+        let result = self.subdivide_active_inner();
+        self.finish_topology_active(saved_pose, result.is_ok());
+        result
+    }
+
+    fn subdivide_active_inner(&mut self) -> Result<usize, String> {
         if self.active >= self.objects.len() {
             return Err("Subdivisi ditolak: tidak ada objek aktif.".into());
         }
@@ -815,13 +1184,18 @@ impl Scene {
         if self.objects[self.active].mesh.vertices.is_empty() {
             return Err("Remesh ditolak: mesh kosong.".into());
         }
+        // Pose di-reset + ikat ulang sesudahnya (seperti Detail+/-),
+        // supaya bind tidak basi oleh penghalusan.
+        let saved_pose = self.prepare_topology_active();
         // Err subdivisi (melebihi batas) bukan kegagalan remesh:
         // mesh yang sudah padat cukup dihaluskan saja.
-        let _ = self.subdivide_active();
+        let _ = self.subdivide_active_inner();
         let mesh = &mut self.objects[self.active].mesh;
         smooth_taubin(mesh, 4);
         mesh.recompute_normals();
-        Ok(mesh.vertices.len())
+        let total = mesh.vertices.len();
+        self.finish_topology_active(saved_pose, true);
+        Ok(total)
     }
 
     /// Gabung SEMUA objek jadi satu mesh: transform tiap objek diterapkan
@@ -832,6 +1206,10 @@ impl Scene {
         if self.objects.len() < 2 || self.active >= self.objects.len() {
             return false;
         }
+        // Pose di-reset supaya gabungan dari bentuk bind, lalu rig
+        // dibuang (indeks objek berubah total); Rig Otomatis bisa
+        // dibuat lagi untuk mesh gabungan.
+        self.reset_pose();
         let active = &self.objects[self.active];
         let (name, color) = (active.name.clone(), active.color);
         let any_colors = self.objects.iter().any(|o| o.mesh.has_colors());
@@ -864,6 +1242,7 @@ impl Scene {
         joined.color = color;
         self.objects = vec![joined];
         self.active = 0;
+        self.rig = None;
         true
     }
 }
@@ -1702,6 +2081,40 @@ pub fn save_project(scene: &Scene) -> String {
             out.push('\n');
         }
     }
+    // Rig opsional di akhir file: tulang (nama, induk, head/tail
+    // bind, rotasi pose) + binding skinning per objek. File lama
+    // tanpa blok ini tetap terbaca (tanpa rig); file dengan rig
+    // tidak bisa dibuka versi aplikasi sebelum v0.8.
+    if let Some(rig) = &scene.rig {
+        out.push_str(&format!("rig {} {}\n", rig.bones.len(), rig.bindings.len()));
+        for bone in &rig.bones {
+            let parent = bone.parent.map(|i| i as i64).unwrap_or(-1);
+            out.push_str(&format!(
+                "bone {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
+                bone.name.len(),
+                bone.name,
+                parent,
+                bone.head[0], bone.head[1], bone.head[2],
+                bone.tail[0], bone.tail[1], bone.tail[2],
+                bone.pose_rotation[0], bone.pose_rotation[1], bone.pose_rotation[2],
+            ));
+        }
+        for binding in &rig.bindings {
+            out.push_str(&format!(
+                "binding {} {}\n",
+                binding.object,
+                binding.bind_positions.len()
+            ));
+            for (pos, weights) in binding.bind_positions.iter().zip(&binding.weights) {
+                out.push_str(&format!(
+                    "b {:?} {:?} {:?} {} {:?} {} {:?}\n",
+                    pos[0], pos[1], pos[2],
+                    weights[0].0, weights[0].1,
+                    weights[1].0, weights[1].1,
+                ));
+            }
+        }
+    }
     out
 }
 
@@ -1745,9 +2158,14 @@ pub fn load_project(text: &str) -> Result<Scene, String> {
 
     let active = parse_usize(next_line(&mut lines, "active")?, "active")?;
     let mut objects = Vec::new();
+    let mut rig_line: Option<String> = None;
     while let Some(line) = lines.next() {
         if line.trim().is_empty() {
             continue;
+        }
+        if line.starts_with("rig ") {
+            rig_line = Some(line.to_string());
+            break;
         }
         // "object <panjang byte> <nama>" — nama boleh mengandung spasi.
         let rest = line
@@ -1921,13 +2339,130 @@ pub fn load_project(text: &str) -> Result<Scene, String> {
             color,
         });
     }
+
+    // Blok rig opsional sesudah semua objek (v0.8+).
+    let rig = match rig_line {
+        None => None,
+        Some(line) => {
+            let mut it = line.split_whitespace();
+            let (bone_count, binding_count) = match (it.next(), it.next(), it.next()) {
+                (Some("rig"), Some(b), Some(n)) => (
+                    b.parse::<usize>().map_err(|_| format!("baris rig rusak: {line:?}"))?,
+                    n.parse::<usize>().map_err(|_| format!("baris rig rusak: {line:?}"))?,
+                ),
+                _ => return Err(format!("baris rig rusak: {line:?}")),
+            };
+            if bone_count == 0 || bone_count > 128 || binding_count > objects.len() {
+                return Err("rig melebihi batas wajar".into());
+            }
+            let parse_floats = |tokens: &[&str], what: &str| -> Result<Vec<f32>, String> {
+                let values: Vec<f32> = tokens
+                    .iter()
+                    .map(|t| t.parse::<f32>())
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| format!("baris {what} rusak"))?;
+                if values.iter().any(|v| !v.is_finite()) {
+                    return Err(format!("baris {what} rusak"));
+                }
+                Ok(values)
+            };
+            let mut bones: Vec<Bone> = Vec::with_capacity(bone_count);
+            for _ in 0..bone_count {
+                let line = next_line(&mut lines, "bone")?;
+                // "bone <panjang nama> <nama> <induk|-1> <9 float>"
+                let rest = line
+                    .strip_prefix("bone ")
+                    .ok_or_else(|| format!("baris bone rusak: {line:?}"))?;
+                let (len, rest) = rest
+                    .split_once(' ')
+                    .ok_or_else(|| format!("baris bone rusak: {line:?}"))?;
+                let len: usize =
+                    len.parse().map_err(|_| format!("baris bone rusak: {line:?}"))?;
+                if len > MAX_NAME_BYTES || rest.len() <= len {
+                    return Err(format!("baris bone rusak: {line:?}"));
+                }
+                let (name, tail) = rest.split_at(len);
+                let tokens: Vec<&str> = tail.split_whitespace().collect();
+                if tokens.len() != 10 {
+                    return Err(format!("baris bone rusak: {line:?}"));
+                }
+                let parent_raw: i64 = tokens[0]
+                    .parse()
+                    .map_err(|_| format!("baris bone rusak: {line:?}"))?;
+                // Induk harus tulang yang sudah dibaca (urutan template).
+                let parent = if parent_raw < 0 {
+                    None
+                } else if (parent_raw as usize) < bones.len() {
+                    Some(parent_raw as usize)
+                } else {
+                    return Err(format!("induk bone tidak valid: {line:?}"));
+                };
+                let f = parse_floats(&tokens[1..], "bone")?;
+                bones.push(Bone {
+                    name: name.to_string(),
+                    parent,
+                    head: [f[0], f[1], f[2]],
+                    tail: [f[3], f[4], f[5]],
+                    pose_rotation: [f[6], f[7], f[8]],
+                });
+            }
+            let mut bindings: Vec<SkinBinding> = Vec::with_capacity(binding_count);
+            for _ in 0..binding_count {
+                let line = next_line(&mut lines, "binding")?;
+                let mut it = line.split_whitespace();
+                let (object, count) = match (it.next(), it.next(), it.next()) {
+                    (Some("binding"), Some(o), Some(c)) => (
+                        o.parse::<usize>()
+                            .map_err(|_| format!("baris binding rusak: {line:?}"))?,
+                        c.parse::<usize>()
+                            .map_err(|_| format!("baris binding rusak: {line:?}"))?,
+                    ),
+                    _ => return Err(format!("baris binding rusak: {line:?}")),
+                };
+                if object >= objects.len()
+                    || count != objects[object].mesh.vertices.len()
+                    || bindings.iter().any(|b: &SkinBinding| b.object == object)
+                {
+                    return Err("binding rig tidak konsisten dengan objek".into());
+                }
+                let mut bind_positions = Vec::with_capacity(count);
+                let mut weights = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let line = next_line(&mut lines, "binding vertex")?;
+                    let tokens: Vec<&str> = line.split_whitespace().collect();
+                    if tokens.len() != 8 || tokens[0] != "b" {
+                        return Err(format!("baris binding rusak: {line:?}"));
+                    }
+                    let pos = parse_floats(&tokens[1..4], "binding")?;
+                    let bone0: usize = tokens[4]
+                        .parse()
+                        .map_err(|_| format!("baris binding rusak: {line:?}"))?;
+                    let bone1: usize = tokens[6]
+                        .parse()
+                        .map_err(|_| format!("baris binding rusak: {line:?}"))?;
+                    let w = parse_floats(&[tokens[5], tokens[7]], "binding")?;
+                    if bone0 >= bone_count
+                        || bone1 >= bone_count
+                        || w.iter().any(|v| !(0.0..=1.0).contains(v))
+                        || (w[0] + w[1] - 1.0).abs() > 0.01
+                    {
+                        return Err(format!("bobot binding tidak valid: {line:?}"));
+                    }
+                    bind_positions.push([pos[0], pos[1], pos[2]]);
+                    weights.push([(bone0, w[0]), (bone1, w[1])]);
+                }
+                bindings.push(SkinBinding { object, bind_positions, weights });
+            }
+            Some(Skeleton { bones, bindings })
+        }
+    };
     if objects.is_empty() {
         return Err("proyek tanpa objek".into());
     }
     if active >= objects.len() {
         return Err("indeks active di luar jangkauan".into());
     }
-    Ok(Scene { objects, active })
+    Ok(Scene { objects, active, rig })
 }
 
 /// Impor Wavefront OBJ dasar: `v` + `f` segitiga/poligon (fan),
@@ -3219,5 +3754,118 @@ f -4//1 -2//1 -1//1
             let m = &small.objects[0].mesh;
             assert!(m.indices.iter().all(|&i| (i as usize) < m.vertices.len()));
         }
+    }
+
+    #[test]
+    fn rig_character_weights_sum_one_and_bones_named() {
+        let mut scene = Scene::new();
+        scene.add_character();
+        let rig = scene.rig.as_ref().expect("template karakter dapat rig");
+        let names: Vec<&str> = rig.bones.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Pinggul", "Dada", "Kepala",
+                "Lengan Atas Kiri", "Lengan Bawah Kiri",
+                "Lengan Atas Kanan", "Lengan Bawah Kanan",
+                "Paha Kiri", "Betis Kiri", "Paha Kanan", "Betis Kanan",
+            ]
+        );
+        // Enam bagian karakter terikat, bobot tiap vertex jumlahnya 1.
+        assert_eq!(rig.bindings.len(), 6);
+        for binding in &rig.bindings {
+            assert_eq!(
+                binding.weights.len(),
+                scene.objects[binding.object].mesh.vertices.len()
+            );
+            for weights in &binding.weights {
+                assert_approx(weights[0].1 + weights[1].1, 1.0);
+                assert!(weights[0].1 >= weights[1].1);
+            }
+        }
+    }
+
+    #[test]
+    fn rig_arm_rotation_moves_arm_vertices_and_reset_restores() {
+        let mut scene = Scene::new();
+        scene.add_character();
+        // Objek Lengan Kiri adalah bagian ketiga template (indeks
+        // sesudah sphere awal + Kepala + Badan).
+        let arm = scene
+            .objects
+            .iter()
+            .position(|o| o.name == "Lengan Kiri")
+            .unwrap();
+        let before: Vec<Vec3> = scene.objects[arm]
+            .mesh
+            .vertices
+            .iter()
+            .map(|v| transform_point(&scene.objects[arm], v.position))
+            .collect();
+        // Putar Lengan Atas Kiri 60 derajat terhadap sumbu Z.
+        assert!(scene.set_bone_pose(3, [0.0, 0.0, 60f32.to_radians()]));
+        let after: Vec<Vec3> = scene.objects[arm]
+            .mesh
+            .vertices
+            .iter()
+            .map(|v| transform_point(&scene.objects[arm], v.position))
+            .collect();
+        let moved = before
+            .iter()
+            .zip(&after)
+            .map(|(a, b)| length(sub(*a, *b)))
+            .fold(0.0f32, f32::max);
+        assert!(moved > 0.2, "vertex lengan nyaris tidak bergerak: {moved}");
+        // Reset pose mengembalikan persis ke bind.
+        assert!(scene.reset_pose());
+        for (v, expected) in scene.objects[arm].mesh.vertices.iter().zip(&before) {
+            let world = transform_point(&scene.objects[arm], v.position);
+            assert!(length(sub(world, *expected)) < 1e-5);
+        }
+    }
+
+    #[test]
+    fn rig_pose_roundtrips_project_and_old_file_has_no_rig() {
+        let mut scene = Scene::new();
+        scene.add_character();
+        assert!(scene.set_bone_pose(2, [0.3, 0.0, 0.0])); // Kepala menunduk
+        let text = save_project(&scene);
+        assert!(text.contains("rig 11 6"));
+        let loaded = load_project(&text).unwrap();
+        let rig = loaded.rig.as_ref().expect("rig terbaca");
+        assert_eq!(rig.bones.len(), 11);
+        assert_eq!(rig.bones[2].name, "Kepala");
+        assert_approx(rig.bones[2].pose_rotation[0], 0.3);
+        assert_eq!(rig.bindings.len(), 6);
+        // Mesh ter-pose ikut tersimpan apa adanya.
+        assert_eq!(loaded.objects[1].mesh.vertices, scene.objects[1].mesh.vertices);
+        // Reset sesudah load tetap mengembalikan ke bind.
+        let mut loaded = loaded;
+        assert!(loaded.reset_pose());
+        // File lama tanpa blok rig tetap terbaca tanpa rig.
+        let plain = Scene::new();
+        let text = save_project(&plain);
+        assert!(!text.contains("\nrig "));
+        assert!(load_project(&text).unwrap().rig.is_none());
+    }
+
+    #[test]
+    fn rig_auto_from_bounds_and_topology_rebinds() {
+        let mut scene = Scene::new();
+        assert!(scene.rig_active_auto());
+        let rig = scene.rig.as_ref().unwrap();
+        assert_eq!(rig.bones.len(), 11);
+        assert_eq!(rig.bindings.len(), 1);
+        // Kepala tulang teratas di sekitar puncak sphere y=1.
+        assert_approx(rig.bones[2].tail[1], 1.0);
+        // Pose lalu Detail+: pose di-reset, binding diikat ulang ke
+        // jumlah vertex baru, pose berikutnya tetap bekerja.
+        assert!(scene.set_bone_pose(1, [0.0, 0.0, 0.5]));
+        let total = scene.subdivide_active().unwrap();
+        let rig = scene.rig.as_ref().unwrap();
+        assert!(!rig.is_posed());
+        assert_eq!(rig.bindings[0].bind_positions.len(), total);
+        assert!(scene.set_bone_pose(1, [0.0, 0.0, 0.5]));
+        assert!(scene.reset_pose());
     }
 }
