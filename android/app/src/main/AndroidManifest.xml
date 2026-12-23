@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Hanya untuk server MCP tertanam (v1.6) saat toggle dinyalakan
+         pengguna; aplikasi tidak menghubungi internet sendiri. -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <application
         android:label="Taliat3D"
         android:icon="@mipmap/ic_launcher"
