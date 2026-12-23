@@ -187,6 +187,36 @@ fn gizmo_segments(
     Some(out)
 }
 
+/// Titik-titik ring putar gizmo untuk sumbu `axis`: lingkaran radius
+/// GIZMO_LEN di bidang tegak lurus sumbu itu, diproyeksikan ke layar.
+/// Murni visual (picking tetap panah); None bila ada titik di belakang
+/// kamera.
+fn gizmo_ring_points(
+    vp: Mat4,
+    center: Vec3,
+    axis: usize,
+    width: u32,
+    height: u32,
+) -> Option<Vec<(f32, f32)>> {
+    let (u, v) = match axis {
+        0 => ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        1 => ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        _ => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    };
+    let mut out = Vec::with_capacity(49);
+    for i in 0..=48 {
+        let t = i as f32 / 48.0 * std::f32::consts::TAU;
+        let (sin, cos) = t.sin_cos();
+        let point = [
+            center[0] + GIZMO_LEN * (cos * u[0] + sin * v[0]),
+            center[1] + GIZMO_LEN * (cos * u[1] + sin * v[1]),
+            center[2] + GIZMO_LEN * (cos * u[2] + sin * v[2]),
+        ];
+        out.push(project_to_screen(vp, point, width, height)?);
+    }
+    Some(out)
+}
+
 fn point_segment_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
     let (ab, ap) = ((b.0 - a.0, b.1 - a.1), (p.0 - a.0, p.1 - a.1));
     let len2 = ab.0 * ab.0 + ab.1 * ab.1;
@@ -599,10 +629,16 @@ impl Gfx {
                     .mesh
                     .vertices
                     .iter()
-                    .map(|v| GpuVertex {
-                        position: v.position,
-                        normal: v.normal,
-                        color,
+                    .enumerate()
+                    .map(|(i, v)| {
+                        // Vertex termask digelapkan supaya area terlindungi
+                        // kelihatan di viewport.
+                        let shade = 1.0 - 0.7 * obj.mesh.mask_at(i);
+                        GpuVertex {
+                            position: v.position,
+                            normal: v.normal,
+                            color: [color[0] * shade, color[1] * shade, color[2] * shade],
+                        }
                     })
                     .collect();
                 self.queue
@@ -619,10 +655,16 @@ impl Gfx {
                     .mesh
                     .vertices
                     .iter()
-                    .map(|v| GpuVertex {
-                        position: v.position,
-                        normal: v.normal,
-                        color,
+                    .enumerate()
+                    .map(|(i, v)| {
+                        // Vertex termask digelapkan supaya area terlindungi
+                        // kelihatan di viewport.
+                        let shade = 1.0 - 0.7 * obj.mesh.mask_at(i);
+                        GpuVertex {
+                            position: v.position,
+                            normal: v.normal,
+                            color: [color[0] * shade, color[1] * shade, color[2] * shade],
+                        }
                     })
                     .collect();
                 let (uniform, bind_group) = make_uniform(&self.device, &self.uniform_layout);
@@ -786,9 +828,13 @@ struct App {
     brush_radius: f32,
     brush_strength: f32,
     symmetry_x: bool,
+    mask_mode: bool,
     slot: usize,
     gizmo_mode: GizmoMode,
     gizmo_drag: Option<GizmoDrag>,
+    // Sumbu gizmo terakhir disentuh: penanda highlight tetap tampil
+    // sesudah drag selesai.
+    gizmo_axis: Option<usize>,
     status: String,
     dirty: bool,
     // kamera orbit
@@ -824,9 +870,11 @@ impl Default for App {
             brush_radius: 0.45,
             brush_strength: 0.35,
             symmetry_x: false,
+            mask_mode: false,
             slot: 1,
             gizmo_mode: GizmoMode::Move,
             gizmo_drag: None,
+            gizmo_axis: None,
             status: "Mode Sculpt: usap sphere untuk membentuk. Dua jari = orbit/zoom.".into(),
             dirty: true,
             yaw: 0.6,
@@ -901,10 +949,41 @@ impl App {
         let avg_scale = (obj.scale[0] + obj.scale[1] + obj.scale[2]) / 3.0;
         let radius = self.brush_radius / avg_scale.max(1e-6);
         let world_hit = taliat3d_core::transform_point(obj, hit);
+        if self.mask_mode {
+            // Mode Mask: usapan menandai vertex terlindungi, bukan
+            // mengubah bentuk. Symmetry X ikut mencerminkan mask.
+            let strength = self.brush_strength;
+            taliat3d_core::paint_mask(
+                &mut self.scene.objects[active].mesh,
+                hit,
+                radius,
+                strength,
+            );
+            if self.symmetry_x {
+                taliat3d_core::paint_mask(
+                    &mut self.scene.objects[active].mesh,
+                    [-hit[0], hit[1], hit[2]],
+                    radius,
+                    strength,
+                );
+            }
+            self.grab_prev_world = Some(world_hit);
+            self.dirty = true;
+            return;
+        }
         let (center, strength, grab_delta) = match self.brush {
             Brush::Draw | Brush::Inflate => (hit, self.brush_strength * 0.12, [0.0; 3]),
             Brush::Smooth | Brush::Flatten | Brush::Crease | Brush::Pinch | Brush::Clay => {
                 (hit, self.brush_strength, [0.0; 3])
+            }
+            Brush::SnakeHook => {
+                // Pusat mengikuti titik sentuh tiap gerakan (tentakel),
+                // delta = gerakan dunia sejak titik sebelumnya.
+                let delta_world = match self.grab_prev_world {
+                    Some(prev) => taliat3d_core::sub(world_hit, prev),
+                    None => [0.0; 3],
+                };
+                (hit, self.brush_strength, world_delta_to_local(obj, delta_world))
             }
             Brush::Grab => {
                 let center = *self.grab_center.get_or_insert(hit);
@@ -984,6 +1063,7 @@ impl App {
             return false;
         };
         self.history.push(&self.scene);
+        self.gizmo_axis = Some(axis);
         self.gizmo_drag = Some(GizmoDrag {
             axis,
             seg: segments[axis],
@@ -1049,9 +1129,12 @@ fn ui(
     brush_radius: &mut f32,
     brush_strength: &mut f32,
     symmetry_x: &mut bool,
+    mask_mode: &mut bool,
     slot: &mut usize,
     gizmo_mode: &mut GizmoMode,
     gizmo: Option<[((f32, f32), (f32, f32)); 3]>,
+    gizmo_rings: &[Option<Vec<(f32, f32)>>; 3],
+    gizmo_axis: Option<usize>,
     status: &mut String,
 ) -> bool {
     let mut changed = false;
@@ -1230,6 +1313,29 @@ fn ui(
                     }
                 }
             }
+            if ui.button("Remesh").clicked() {
+                let before = scene.clone();
+                match scene.remesh_active() {
+                    Ok(total_vertices) => {
+                        history.push(&before);
+                        changed = true;
+                        *status = format!(
+                            "Remesh selesai: sekarang {total_vertices} vertex."
+                        );
+                    }
+                    Err(e) => *status = e,
+                }
+            }
+            if ui.button("Gabung").clicked() {
+                let before = scene.clone();
+                if scene.join_all() {
+                    history.push(&before);
+                    changed = true;
+                    *status = "Semua objek digabung jadi satu.".into();
+                } else {
+                    *status = "Gabung butuh minimal dua objek.".into();
+                }
+            }
         });
         // Daftar objek: tap nama untuk menjadikannya aktif.
         ui.horizontal_wrapped(|ui| {
@@ -1304,6 +1410,7 @@ fn ui(
                     (Brush::Crease, "Crease"),
                     (Brush::Pinch, "Pinch"),
                     (Brush::Clay, "Clay"),
+                    (Brush::SnakeHook, "Snake Hook"),
                 ];
                 let cell = (ui.available_width() - 12.0) / 3.0;
                 for row in brushes.chunks(3) {
@@ -1322,7 +1429,27 @@ fn ui(
                         }
                     });
                 }
-                ui.checkbox(symmetry_x, "Symmetry X");
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(symmetry_x, "Symmetry X");
+                    if ui.checkbox(mask_mode, "Mask").changed() {
+                        *status = if *mask_mode {
+                            "Mode Mask: usap untuk melindungi area dari brush."
+                                .into()
+                        } else {
+                            "Mode Mask mati.".into()
+                        };
+                    }
+                    if ui.button("Hapus Mask").clicked() {
+                        let before = scene.clone();
+                        if scene.active_mut().mesh.clear_mask() {
+                            history.push(&before);
+                            changed = true;
+                            *status = "Mask objek aktif dihapus.".into();
+                        } else {
+                            *status = "Objek aktif tidak punya mask.".into();
+                        }
+                    }
+                });
                 ui.spacing_mut().slider_width = (ui.available_width() - 150.0).max(100.0);
                 ui.add(egui::Slider::new(brush_radius, 0.05..=1.2).text("Ukuran brush"));
                 ui.add(egui::Slider::new(brush_strength, 0.02..=1.0).text("Kekuatan"));
@@ -1398,20 +1525,56 @@ fn ui(
             egui::Color32::from_rgb(77, 230, 77),  // Y hijau
             egui::Color32::from_rgb(77, 115, 242), // Z biru
         ];
-        for (&(a, b), color) in segments.iter().zip(colors) {
+        // Ring putar (mode Putar): lingkaran tiap sumbu, sumbu aktif
+        // lebih tebal/terang. Visual saja, picking tetap panah.
+        for (axis, ring) in gizmo_rings.iter().enumerate() {
+            if let Some(points) = ring {
+                let active = gizmo_axis == Some(axis);
+                let width = if active { 3.5_f32 } else { 1.5_f32 };
+                let color = if active {
+                    colors[axis]
+                } else {
+                    colors[axis].gamma_multiply(0.45)
+                };
+                for pair in points.windows(2) {
+                    painter.line_segment(
+                        [
+                            egui::pos2(pair[0].0 / ppp, pair[0].1 / ppp),
+                            egui::pos2(pair[1].0 / ppp, pair[1].1 / ppp),
+                        ],
+                        egui::Stroke::new(width, color),
+                    );
+                }
+            }
+        }
+        for (axis, (&(a, b), color)) in segments.iter().zip(colors).enumerate() {
+            let active = gizmo_axis == Some(axis);
             let a = egui::pos2(a.0 / ppp, a.1 / ppp);
             let b = egui::pos2(b.0 / ppp, b.1 / ppp);
             let dir = (b - a).normalized();
             let perp = egui::vec2(-dir.y, dir.x);
-            painter.line_segment([a, b], egui::Stroke::new(3.0_f32, color));
+            if active {
+                // Penanda sumbu aktif: garis putih tebal di belakang panah
+                // + label huruf sumbu di ujungnya.
+                painter.line_segment([a, b], egui::Stroke::new(7.0_f32, egui::Color32::WHITE));
+                painter.text(
+                    b + dir * 16.0,
+                    egui::Align2::CENTER_CENTER,
+                    ["X", "Y", "Z"][axis],
+                    egui::FontId::proportional(18.0),
+                    egui::Color32::WHITE,
+                );
+            }
+            let width = if active { 4.5_f32 } else { 3.0_f32 };
+            painter.line_segment([a, b], egui::Stroke::new(width, color));
             // Kepala panah: dua garis pendek dari ujung.
             for side in [1.0, -1.0] {
                 painter.line_segment(
                     [b, b - dir * 14.0 + perp * 7.0 * side],
-                    egui::Stroke::new(3.0_f32, color),
+                    egui::Stroke::new(width, color),
                 );
             }
-            painter.circle_filled(b, 5.0, color);
+            painter.circle_filled(b, if active { 7.0 } else { 5.0 }, color);
         }
         let c = segments[0].0;
         painter.circle_filled(egui::pos2(c.0 / ppp, c.1 / ppp), 5.0, egui::Color32::WHITE);
@@ -1430,8 +1593,10 @@ impl App {
             brush_radius,
             brush_strength,
             symmetry_x,
+            mask_mode,
             slot,
             gizmo_mode,
+            gizmo_axis,
             status,
             dirty,
             yaw,
@@ -1458,6 +1623,16 @@ impl App {
         } else {
             None
         };
+        // Ring putar hanya di mode Putar supaya viewport tidak ramai.
+        let gizmo_rings: [Option<Vec<(f32, f32)>>; 3] =
+            if *mode == Mode::Object && *gizmo_mode == GizmoMode::Rotate {
+                let center = scene.objects[scene.active].position;
+                [0, 1, 2].map(|axis| {
+                    gizmo_ring_points(vp, center, axis, gfx.config.width, gfx.config.height)
+                })
+            } else {
+                [None, None, None]
+            };
         let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
         let full_output = gfx.egui_ctx.run(raw_input, |ctx| {
             if ui(
@@ -1469,9 +1644,12 @@ impl App {
                 brush_radius,
                 brush_strength,
                 symmetry_x,
+                mask_mode,
                 slot,
                 gizmo_mode,
                 gizmo,
+                &gizmo_rings,
+                *gizmo_axis,
                 status,
             ) {
                 *dirty = true;
@@ -1841,6 +2019,24 @@ mod tests {
         assert_eq!(pick_gizmo_axis((0.0, 0.0), &segs, GIZMO_PICK_PX), None);
         assert!((point_segment_distance((0.0, 3.0), (-4.0, 0.0), (4.0, 0.0)) - 3.0).abs() < 1e-6);
         assert!((point_segment_distance((10.0, 0.0), (-4.0, 0.0), (4.0, 0.0)) - 6.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gizmo_ring_points_form_closed_circle() {
+        // Ring sumbu Z di proyeksi identitas: lingkaran layar radius
+        // GIZMO_LEN/2 * lebar piksel, tertutup (titik awal = akhir).
+        let ring = gizmo_ring_points(IDENTITY, [0.0; 3], 2, 800, 600).unwrap();
+        assert_eq!(ring.len(), 49);
+        assert!((ring[0].0 - ring[48].0).abs() < 1e-4);
+        assert!((ring[0].1 - ring[48].1).abs() < 1e-4);
+        for &(x, y) in &ring {
+            // Elips karena aspect layar: cek titik di dalam kotak ring.
+            assert!((x - 400.0).abs() <= GIZMO_LEN / 2.0 * 800.0 + 1e-3);
+            assert!((y - 300.0).abs() <= GIZMO_LEN / 2.0 * 600.0 + 1e-3);
+        }
+        // Titik ring terjauh dari pusat mendekati radius penuh sumbu X.
+        let max_dx = ring.iter().map(|&(x, _)| (x - 400.0).abs()).fold(0.0, f32::max);
+        assert!((max_dx - GIZMO_LEN / 2.0 * 800.0).abs() < 1.0);
     }
 
     #[test]
