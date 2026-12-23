@@ -105,6 +105,12 @@ f 3 8 4
 f 4 8 5
 f 4 5 1
 OBJ
+# v1.4.2: perintah adb shell ber-sh -c HARUS satu string utuh:
+# adb shell menggabungkan argumen tanpa quoting, jadi bentuk
+# run-as pkg sh -c 'mkdir -p ...' sampai ke perangkat sebagai
+# sh -c mkdir (tanpa argumen) -> "mkdir: Needs 1 argument"
+# (run v1.4.1). Bungkus seluruh perintah remote dalam satu
+# argumen ter-quote.
 # v1.4.1: JANGAN alirkan OBJ lewat stdin `adb exec-in run-as cat`
 # — di run #84 file yang sampai kosong/rusak ("OBJ tanpa
 # vertex/face"). Tulis di runner, adb push ke /data/local/tmp,
@@ -114,8 +120,8 @@ OBJ_BYTES="$(wc -c < "$OUT/impor-tes.obj" | tr -d ' ')"
 echo "OBJ tes di runner: $OBJ_BYTES byte"
 if adb push "$OUT/impor-tes.obj" /data/local/tmp/impor-tes.obj > "$OUT/impor-push.log" 2>&1 \
    && adb shell chmod 644 /data/local/tmp/impor-tes.obj \
-   && adb shell run-as "$PKG" sh -c 'mkdir -p files/Taliat3D && cp /data/local/tmp/impor-tes.obj files/Taliat3D/impor-terpilih.obj' 2> "$OUT/impor-runas.log"; then
-  COPIED_BYTES="$(adb shell run-as "$PKG" sh -c 'wc -c < files/Taliat3D/impor-terpilih.obj' 2>>"$OUT/impor-runas.log" | tr -d '\r ')"
+   && adb shell "run-as $PKG sh -c 'mkdir -p files/Taliat3D && cp /data/local/tmp/impor-tes.obj files/Taliat3D/impor-terpilih.obj'" 2> "$OUT/impor-runas.log"; then
+  COPIED_BYTES="$(adb shell "run-as $PKG sh -c 'wc -c < files/Taliat3D/impor-terpilih.obj'" 2>>"$OUT/impor-runas.log" | tr -d '\r ')"
   adb shell run-as "$PKG" ls -l files/Taliat3D/ >> "$OUT/impor-runas.log" 2>&1 || true
   echo "OBJ tersalin ke internal aplikasi: ${COPIED_BYTES:-?} byte (runner $OBJ_BYTES)" | tee -a "$OUT/impor-runas.log"
   if [ -n "$COPIED_BYTES" ] && [ "$COPIED_BYTES" = "$OBJ_BYTES" ]; then
