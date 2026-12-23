@@ -144,6 +144,12 @@ dan brush. Clean-room: tidak ada kode, aset, atau ikon mereka yang disalin.
   `com.pedjoeangsolo.taliat3d`, minSdk 26, targetSdk 35) membungkus
   `libtaliat3d_app.so` hasil cargo-ndk; ikon launcher (mipmap +
   adaptive icon) di `android/app/src/main/res/`.
+- `crates/ffi` (`taliat3d-ffi`) + `android-kotlin/` — **spike kulit
+  Kotlin** (inti Rust + kulit Kotlin tipis, egui sementara): API kasar
+  ber-batch bebas egui + JNI `NativeBridge` + panel native sederhana
+  dengan viewport placeholder. Terpisah dari aplikasi v0.7 yang jalan
+  (applicationId `...taliat3d.spike`); rencana dan checklist paritas
+  di `docs/arsitektur-kotlin.md`.
 - `assets/logo.png` — logo proyek (kubus tanah liat oranye).
 - `.github/workflows/android.yml` — build + verifikasi APK arm64
   (artifact `taliat3d-debug-apk`) dan job smoke test emulator x86_64

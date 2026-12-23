@@ -2180,6 +2180,14 @@ name = "taliat3d-core"
 version = "0.7.0"
 
 [[package]]
+name = "taliat3d-ffi"
+version = "0.7.0"
+dependencies = [
+ "jni 0.21.1",
+ "taliat3d-core",
+]
+
+[[package]]
 name = "termcolor"
 version = "1.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
