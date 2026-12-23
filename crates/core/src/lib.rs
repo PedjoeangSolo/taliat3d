@@ -326,6 +326,32 @@ impl Object {
 /// Batas jumlah vertex hasil subdivisi satu objek (jaga RAM/performa HP).
 pub const MAX_SUBDIVIDE_VERTICES: usize = 250_000;
 
+/// Sumbu dunia/lokal untuk operasi cermin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Axis {
+    X,
+    Y,
+    Z,
+}
+
+impl Axis {
+    fn index(self) -> usize {
+        match self {
+            Axis::X => 0,
+            Axis::Y => 1,
+            Axis::Z => 2,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Axis::X => "X",
+            Axis::Y => "Y",
+            Axis::Z => "Z",
+        }
+    }
+}
+
 /// Scene: daftar objek + indeks objek aktif. Selalu minimal satu objek
 /// lewat API ini (delete_active menolak menghapus yang terakhir).
 #[derive(Debug, Clone, PartialEq)]
@@ -398,6 +424,50 @@ impl Scene {
         obj.name = self.unique_name(&obj.name.clone());
         self.objects.push(obj);
         self.active = self.objects.len() - 1;
+    }
+
+    /// Duplikat objek aktif: salinan mandiri (mesh/transform/warna sama),
+    /// nama unik pola `unique_name`, digeser +0.3 di X dan Z supaya tidak
+    /// menumpuk persis, lalu jadi objek aktif. False bila tidak ada aktif.
+    pub fn duplicate_active(&mut self) -> bool {
+        if self.active >= self.objects.len() {
+            return false;
+        }
+        let mut obj = self.objects[self.active].clone();
+        obj.name = self.unique_name(&obj.name.clone());
+        obj.position[0] += 0.3;
+        obj.position[2] += 0.3;
+        self.objects.push(obj);
+        self.active = self.objects.len() - 1;
+        true
+    }
+
+    /// Objek BARU hasil cermin objek aktif terhadap bidang sumbu `axis`
+    /// melalui titik asal dunia (mis. Axis::X: bidang x=0), jadi aktif.
+    /// Posisi dan vertex lokal komponen sumbu itu dinegasikan, winding
+    /// tiap segitiga dibalik, normal dihitung ulang.
+    /// shortcut: rotasi/skala disalin apa adanya, jadi cermin dunia hanya
+    /// persis bila rotasi nol (rotasi non-nol tidak dikonjugasikan);
+    /// upgrade ke transform cermin penuh bila itu dibutuhkan.
+    /// False bila tidak ada objek aktif.
+    pub fn mirror_active(&mut self, axis: Axis) -> bool {
+        if self.active >= self.objects.len() {
+            return false;
+        }
+        let i = axis.index();
+        let mut obj = self.objects[self.active].clone();
+        obj.name = self.unique_name(&format!("{} cermin {}", obj.name, axis.label()));
+        obj.position[i] = -obj.position[i];
+        for v in &mut obj.mesh.vertices {
+            v.position[i] = -v.position[i];
+        }
+        for tri in obj.mesh.indices.chunks_exact_mut(3) {
+            tri.swap(1, 2);
+        }
+        obj.mesh.recompute_normals();
+        self.objects.push(obj);
+        self.active = self.objects.len() - 1;
+        true
     }
 
     /// Hapus objek aktif; objek terakhir tidak pernah dihapus.
@@ -644,6 +714,46 @@ pub fn sculpt(
     mesh.recompute_normals();
 }
 
+/// Seperti `sculpt`, tapi sapuan yang sama juga diterapkan di titik
+/// cermin sumbu X lokal (bidang x=0 ruang mesh): `center` dan
+/// `grab_delta` komponen X dinegasikan untuk sapuan cerminnya.
+/// Kedua sapuan dihitung dari snapshot posisi yang sama lalu deltanya
+/// dijumlah, jadi hasilnya persis simetris dan tidak tergantung urutan
+/// (daerah tumpang tindih di dekat bidang cermin menerima kedua delta).
+/// shortcut: clone mesh per sapuan demi delta simetris persis; upgrade
+/// ke hitung delta tanpa clone bila mesh raksasa terasa lambat di HP.
+pub fn sculpt_mirrored_x(
+    mesh: &mut Mesh,
+    center: Vec3,
+    radius: f32,
+    strength: f32,
+    brush: Brush,
+    grab_delta: Vec3,
+) {
+    if radius <= 0.0 {
+        return;
+    }
+    let before: Vec<Vec3> = mesh.vertices.iter().map(|v| v.position).collect();
+    let mut mirrored = mesh.clone();
+    sculpt(
+        &mut mirrored,
+        [-center[0], center[1], center[2]],
+        radius,
+        strength,
+        brush,
+        [-grab_delta[0], grab_delta[1], grab_delta[2]],
+    );
+    sculpt(mesh, center, radius, strength, brush, grab_delta);
+    for (v, (m, b)) in mesh
+        .vertices
+        .iter_mut()
+        .zip(mirrored.vertices.iter().zip(&before))
+    {
+        v.position = add(v.position, sub(m.position, *b));
+    }
+    mesh.recompute_normals();
+}
+
 fn rot_x(p: Vec3, angle: f32) -> Vec3 {
     let (s, c) = angle.sin_cos();
     [p[0], c * p[1] - s * p[2], s * p[1] + c * p[2]]
@@ -737,6 +847,35 @@ pub fn export_obj(scene: &Scene) -> String {
             out.push_str(&format!("f {a}//{a} {b}//{b} {c}//{c}\n"));
         }
         offset += obj.mesh.vertices.len() as u32;
+    }
+    out
+}
+
+/// Export STL biner: semua objek, transform diterapkan ke vertex,
+/// normal segitiga dihitung dari winding hasil transform.
+/// Header 80 byte tidak diawali "solid" (itu penanda STL ASCII).
+pub fn export_stl(scene: &Scene) -> Vec<u8> {
+    let triangles: usize = scene.objects.iter().map(|o| o.mesh.triangle_count()).sum();
+    let mut out = Vec::with_capacity(84 + 50 * triangles);
+    let mut header = [0u8; 80];
+    header[..19].copy_from_slice(b"Taliat3D binary STL");
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&(triangles as u32).to_le_bytes());
+    for obj in &scene.objects {
+        for tri in obj.mesh.indices.chunks_exact(3) {
+            let p = [
+                transform_point(obj, obj.mesh.vertices[tri[0] as usize].position),
+                transform_point(obj, obj.mesh.vertices[tri[1] as usize].position),
+                transform_point(obj, obj.mesh.vertices[tri[2] as usize].position),
+            ];
+            let normal = normalize(cross(sub(p[1], p[0]), sub(p[2], p[0])));
+            for v in [normal, p[0], p[1], p[2]] {
+                for c in v {
+                    out.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+            out.extend_from_slice(&0u16.to_le_bytes()); // attribute byte count
+        }
     }
     out
 }
@@ -1632,5 +1771,134 @@ f -4//1 -2//1 -1//1
         assert!(side_dz < 0.02, "side_dz={side_dz}");
         // Vertex jauh di luar radius tidak berubah sama sekali.
         assert_eq!(m.vertices[bottom].position, bottom_before);
+    }
+
+    #[test]
+    fn duplicate_active_unique_name_offset_independent() {
+        let mut scene = Scene::new();
+        scene.objects[0].position = [1.0, 2.0, 3.0];
+        assert!(scene.duplicate_active());
+        assert_eq!(scene.objects.len(), 2);
+        assert_eq!(scene.active, 1);
+        assert_eq!(scene.objects[1].name, "Sphere2");
+        assert_eq!(scene.objects[1].position, [1.3, 2.0, 3.3]);
+        // Mesh awal identik, tapi salinan mandiri: mengubah salinan
+        // tidak menyentuh aslinya.
+        assert_eq!(scene.objects[1].mesh, scene.objects[0].mesh);
+        let original = scene.objects[0].mesh.vertices[0].position;
+        scene.objects[1].mesh.vertices[0].position = [9.0; 3];
+        assert_eq!(scene.objects[0].mesh.vertices[0].position, original);
+        // Duplikat lagi dari objek asal: nama tetap unik.
+        scene.active = 0;
+        assert!(scene.duplicate_active());
+        assert_eq!(scene.objects[2].name, "Sphere3");
+        assert_eq!(scene.active, 2);
+    }
+
+    #[test]
+    fn mirror_active_all_axes_position_name_outward() {
+        for (axis, i, label) in [(Axis::X, 0, "X"), (Axis::Y, 1, "Y"), (Axis::Z, 2, "Z")] {
+            let mut scene = Scene::new();
+            scene.objects[0].position = [2.0, 1.0, -1.0];
+            assert!(scene.mirror_active(axis));
+            assert_eq!(scene.objects.len(), 2);
+            assert_eq!(scene.active, 1);
+            let (src, mirrored) = (&scene.objects[0], &scene.objects[1]);
+            assert_eq!(mirrored.name, format!("Sphere cermin {label}"));
+            // Posisi tercermin terhadap bidang sumbu lewat titik asal.
+            let mut expected = src.position;
+            expected[i] = -expected[i];
+            assert_eq!(mirrored.position, expected);
+            // Vertex lokal tercermin per indeks yang sama.
+            for (a, b) in src.mesh.vertices.iter().zip(&mirrored.mesh.vertices) {
+                let mut p = a.position;
+                p[i] = -p[i];
+                assert_eq!(b.position, p);
+            }
+            // Winding dibalik + normal dihitung ulang: normal mengarah
+            // keluar (rata-rata dot normal dengan posisi vertex > 0),
+            // dan normal muka tiap segitiga non-degenerat searah centroid.
+            let mean_dot: f32 = mirrored
+                .mesh
+                .vertices
+                .iter()
+                .map(|v| dot(v.normal, v.position))
+                .sum::<f32>()
+                / mirrored.mesh.vertices.len() as f32;
+            assert!(mean_dot > 0.5, "axis {label} mean_dot={mean_dot}");
+            for tri in mirrored.mesh.indices.chunks_exact(3) {
+                let p: Vec<Vec3> = tri
+                    .iter()
+                    .map(|&j| mirrored.mesh.vertices[j as usize].position)
+                    .collect();
+                let face = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+                if length(face) < 1e-6 {
+                    continue; // segitiga degenerat di kutub sphere
+                }
+                let centroid = scale_vec(add(add(p[0], p[1]), p[2]), 1.0 / 3.0);
+                assert!(dot(face, centroid) > 0.0, "axis {label} winding terbalik");
+            }
+            // Asli tidak berubah.
+            assert_eq!(src.position, [2.0, 1.0, -1.0]);
+        }
+    }
+
+    #[test]
+    fn export_stl_binary_layout_and_transform() {
+        let mut scene = Scene::new();
+        scene.objects[0].mesh = cube(2.0);
+        scene.objects[0].position = [10.0, 0.0, 0.0];
+        scene.add_cube(); // 12 + 12 segitiga
+        let stl = export_stl(&scene);
+        let n: usize = scene.objects.iter().map(|o| o.mesh.triangle_count()).sum();
+        assert_eq!(n, 24);
+        assert_eq!(stl.len(), 84 + 50 * n);
+        assert_ne!(&stl[..5], b"solid");
+        assert_eq!(u32::from_le_bytes(stl[80..84].try_into().unwrap()), n as u32);
+        // Baca balik: normal satuan, attr 0, dan transform objek pertama
+        // terbukti dari vertex x di sekitar 10 +/- 1.
+        let f32_at = |off: usize| f32::from_le_bytes(stl[off..off + 4].try_into().unwrap());
+        let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
+        for t in 0..n {
+            let base = 84 + 50 * t;
+            let normal = [f32_at(base), f32_at(base + 4), f32_at(base + 8)];
+            assert_approx(length(normal), 1.0);
+            assert_eq!(u16::from_le_bytes(stl[base + 48..base + 50].try_into().unwrap()), 0);
+            if t < 12 {
+                for v in 0..3 {
+                    let x = f32_at(base + 12 + 12 * v);
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+            }
+        }
+        assert_approx(min_x, 9.0);
+        assert_approx(max_x, 11.0);
+    }
+
+    #[test]
+    fn sculpt_mirrored_x_symmetric_draw_and_grab() {
+        // Draw di +X: vertex di -X ikut mengembang secara simetris persis.
+        let mut m = uv_sphere(1.0, 48, 32);
+        let right = nearest_vertex(&m, [1.0, 0.0, 0.0]);
+        let left = nearest_vertex(&m, [-1.0, 0.0, 0.0]);
+        sculpt_mirrored_x(&mut m, [1.0, 0.0, 0.0], 0.5, 0.2, Brush::Draw, [0.0; 3]);
+        let (r, l) = (m.vertices[right].position, m.vertices[left].position);
+        assert!(length(r) > 1.15, "kanan {r:?}");
+        assert!(length(l) > 1.15, "kiri {l:?}");
+        assert!(
+            (l[0] + r[0]).abs() < 1e-4 && (l[1] - r[1]).abs() < 1e-4 && (l[2] - r[2]).abs() < 1e-4,
+            "tidak simetris: kanan {r:?} kiri {l:?}"
+        );
+        // Grab: delta cermin komponen X-nya terbalik.
+        let mut m = uv_sphere(1.0, 48, 32);
+        let right = nearest_vertex(&m, [1.0, 0.0, 0.0]);
+        let left = nearest_vertex(&m, [-1.0, 0.0, 0.0]);
+        sculpt_mirrored_x(&mut m, [1.0, 0.0, 0.0], 0.5, 0.0, Brush::Grab, [0.3, 0.1, 0.0]);
+        let (r, l) = (m.vertices[right].position, m.vertices[left].position);
+        assert!(r[0] > 1.25 && r[1] > 0.08, "kanan {r:?}");
+        assert!(l[0] < -1.25 && l[1] > 0.08, "kiri {l:?}");
+        assert!((l[0] + r[0]).abs() < 1e-4 && (l[1] - r[1]).abs() < 1e-4,
+            "grab tidak simetris: kanan {r:?} kiri {l:?}");
     }
 }
