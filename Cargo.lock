@@ -940,6 +940,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2162,13 +2164,14 @@ dependencies = [
 
 [[package]]
 name = "taliat3d-app"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "android-activity",
  "bytemuck",
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "image",
  "pollster",
  "taliat3d-core",
  "wgpu",
@@ -2177,11 +2180,11 @@ dependencies = [
 
 [[package]]
 name = "taliat3d-core"
-version = "1.4.2"
+version = "1.5.0"
 
 [[package]]
 name = "taliat3d-ffi"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "jni 0.21.1",
  "taliat3d-core",
