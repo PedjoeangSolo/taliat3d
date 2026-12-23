@@ -153,14 +153,18 @@ struct PanelLayout {
 
 fn panel_layout(screen_height: f32, bottom_open: bool) -> PanelLayout {
     let h = screen_height.max(1.0);
+    // Header portrait dua baris (v1.4.1: File+mode, lalu
+    // transform+pandangan+Undo) + inset status bar + baris status
+    // butuh ~132dp tetap; dulu header satu baris scroll-horizontal
+    // sehingga tombol kanan terpotong keluar layar di portrait.
+    let top_max = 132.0_f32.min(h * 0.30);
     let bottom_max = if bottom_open {
-        h * 0.45
+        // Sisa anggaran panel 60%, maks 45% layar.
+        (h * 0.60 - top_max).clamp(0.0, h * 0.45)
     } else {
         // Header toggle + inset gesture bar saja.
         56.0_f32.min(h * 0.45)
     };
-    // Cap 160dp: di layar tinggi panel atas tidak perlu ikut membesar.
-    let top_max = (h * 0.60 - bottom_max).clamp(0.0, 160.0);
     PanelLayout {
         top_max,
         bottom_max,
@@ -181,7 +185,14 @@ fn panel_layout(screen_height: f32, bottom_open: bool) -> PanelLayout {
 fn file_menu_rect(screen: egui::Rect) -> egui::Rect {
     let width = (screen.width() - 16.0).clamp(160.0, 380.0);
     let x = screen.center().x - width / 2.0;
-    let y = screen.top() + 88.0;
+    // Di bawah header: portrait dua baris + inset + status (~140dp),
+    // landscape header tipis satu baris (~64dp).
+    let y = screen.top()
+        + if screen.width() > screen.height() {
+            64.0
+        } else {
+            140.0
+        };
     // Sisakan 64dp untuk header panel bawah di dasar layar.
     let max_height = (screen.bottom() - 64.0 - y).max(120.0);
     egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, max_height))
@@ -225,12 +236,17 @@ enum ViewPreset {
     Perspective,
 }
 
+/// Jarak kamera awal/preset. 7.0 (v1.4.1, dulu 4.5): sphere awal
+/// radius 1 tidak lagi memenuhi viewport portrait yang sempit
+/// (FOV horizontal kecil), grid di sekitarnya ikut terlihat.
+const DEFAULT_DISTANCE: f32 = 7.0;
+
 fn view_preset(preset: ViewPreset) -> (f32, f32, f32, Vec3) {
     match preset {
-        ViewPreset::Front => (0.0, 0.0, 4.5, [0.0; 3]),
-        ViewPreset::Side => (std::f32::consts::FRAC_PI_2, 0.0, 4.5, [0.0; 3]),
-        ViewPreset::Top => (0.0, 1.45, 4.5, [0.0; 3]),
-        ViewPreset::Perspective => (0.6, 0.45, 4.5, [0.0; 3]),
+        ViewPreset::Front => (0.0, 0.0, DEFAULT_DISTANCE, [0.0; 3]),
+        ViewPreset::Side => (std::f32::consts::FRAC_PI_2, 0.0, DEFAULT_DISTANCE, [0.0; 3]),
+        ViewPreset::Top => (0.0, 1.45, DEFAULT_DISTANCE, [0.0; 3]),
+        ViewPreset::Perspective => (0.6, 0.45, DEFAULT_DISTANCE, [0.0; 3]),
     }
 }
 
@@ -1505,7 +1521,7 @@ impl Default for App {
             gfx: None,
             scene: Scene::new(),
             history: History::new(),
-            mode: Mode::Sculpt,
+            mode: Mode::Object,
             brush: Brush::Draw,
             brush_radius: 0.45,
             brush_strength: 0.35,
@@ -1526,11 +1542,11 @@ impl Default for App {
             anim_frame: 0.0,
             anim_playing: false,
             anim_last: None,
-            status: "Sculpt: usap untuk membentuk. Dua jari = orbit/zoom, mode Objek satu jari = orbit.".into(),
+            status: "Objek: seret untuk orbit, tap objek untuk memilih, dua jari geser/zoom kamera. Sculpt untuk membentuk.".into(),
             dirty: true,
             yaw: 0.6,
             pitch: 0.45,
-            distance: 4.5,
+            distance: DEFAULT_DISTANCE,
             target: [0.0; 3],
             touches: HashMap::new(),
             ui_touches: Default::default(),
@@ -2533,6 +2549,55 @@ match mode {
     changed
 }
 
+/// Baris alat header: mode transform (Geser/Putar/Skala ala G/R/S
+/// Blender), pandangan cepat (Depan/Sisi/Atas/Persp), Undo.
+/// Dipakai sebagai baris kedua header portrait dan lanjutan baris
+/// tunggal header landscape. Label dipendekkan ("Sisi", bukan
+/// "Samping") supaya baris ini muat utuh di lebar portrait 393dp
+/// tanpa scroll horizontal (v1.4.1).
+#[allow(clippy::too_many_arguments)]
+fn header_tools(
+    ui: &mut egui::Ui,
+    scene: &mut Scene,
+    history: &mut History,
+    gizmo_mode: &mut GizmoMode,
+    yaw: &mut f32,
+    pitch: &mut f32,
+    distance: &mut f32,
+    target: &mut Vec3,
+    status: &mut String,
+    changed: &mut bool,
+) {
+    ui.selectable_value(gizmo_mode, GizmoMode::Move, "Geser");
+    ui.selectable_value(gizmo_mode, GizmoMode::Rotate, "Putar");
+    ui.selectable_value(gizmo_mode, GizmoMode::Scale, "Skala");
+    ui.separator();
+    for (preset, label) in [
+        (ViewPreset::Front, "Depan"),
+        (ViewPreset::Side, "Sisi"),
+        (ViewPreset::Top, "Atas"),
+        (ViewPreset::Perspective, "Persp"),
+    ] {
+        if ui.button(label).clicked() {
+            let (y, p, d, t) = view_preset(preset);
+            *yaw = y;
+            *pitch = p;
+            *distance = d;
+            *target = t;
+            *status = format!("Pandangan {label}.");
+        }
+    }
+    ui.separator();
+    if ui.button("Undo").clicked() {
+        if history.undo(scene) {
+            *changed = true;
+            *status = "Undo.".into();
+        } else {
+            *status = "Tidak ada yang bisa di-undo.".into();
+        }
+    }
+}
+
 fn ui(
     ctx: &egui::Context,
     scene: &mut Scene,
@@ -2601,72 +2666,76 @@ fn ui(
         v.widgets.hovered.bg_fill = egui::Color32::from_rgb(80, 80, 80);
         v.widgets.inactive.bg_fill = egui::Color32::from_rgb(56, 56, 56);
     });
-    // Header atas ala Blender: File + mode (portrait) / File +
-    // transform + pandangan cepat (landscape, mode di toolbar kiri).
+    // Header atas ala Blender. Portrait (v1.4.1): DUA baris tanpa
+    // scroll horizontal — baris 1 File + mode, baris 2 transform +
+    // pandangan + Undo, lalu status. Dulu satu baris di dalam
+    // ScrollArea horizontal: di lebar 393dp "Render" terpotong jadi
+    // "Ren" dan tombol transform/pandangan tidak terlihat sama
+    // sekali (temuan screenshot emulator v1.4). Landscape: satu
+    // baris File + alat, mode di toolbar kiri.
     egui::TopBottomPanel::top("atas")
         .resizable(false)
         .max_height(layout.header_max)
         .show(ctx, |ui| {
+            // Baris header kompak: target sentuh 32dp, jarak rapat,
+            // supaya dua baris + inset + status muat di anggaran
+            // header portrait (panel_layout top_max ~132dp).
+            ui.spacing_mut().interact_size = egui::vec2(32.0, 32.0);
+            ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+            ui.spacing_mut().button_padding = egui::vec2(5.0, 4.0);
             // Inset aman status bar Android (~28dp) hanya di portrait;
             // di landscape status bar biasanya di sisi, header tipis.
             if !landscape {
                 ui.add_space(28.0);
             }
-            egui::ScrollArea::horizontal()
-                .id_salt("header-scroll")
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(*file_open, "File")
-                            .on_hover_text("Ekspor, impor, slot proyek")
-                            .clicked()
-                        {
-                            *file_open = !*file_open;
-                        }
-                        if !landscape {
-                            ui.separator();
-                            ui.selectable_value(mode, Mode::Object, "Objek");
-                            ui.selectable_value(mode, Mode::Sculpt, "Sculpt");
-                            ui.selectable_value(mode, Mode::Paint, "Paint");
-                            ui.selectable_value(mode, Mode::Pose, "Pose/Animasi");
-                            ui.selectable_value(mode, Mode::Render, "Render");
-                        }
-                        ui.separator();
-                        // Mode transform ala Blender (G/R/S): tombol
-                        // jelas di header, slider presisi tetap di
-                        // Properties.
-                        ui.selectable_value(gizmo_mode, GizmoMode::Move, "Geser");
-                        ui.selectable_value(gizmo_mode, GizmoMode::Rotate, "Putar");
-                        ui.selectable_value(gizmo_mode, GizmoMode::Scale, "Skala");
-                        ui.separator();
-                        // Pandangan cepat ala numpad Blender.
-                        for (preset, label) in [
-                            (ViewPreset::Front, "Depan"),
-                            (ViewPreset::Side, "Samping"),
-                            (ViewPreset::Top, "Atas"),
-                            (ViewPreset::Perspective, "Persp"),
-                        ] {
-                            if ui.button(label).clicked() {
-                                let (y, p, d, t) = view_preset(preset);
-                                *yaw = y;
-                                *pitch = p;
-                                *distance = d;
-                                *target = t;
-                                *status = format!("Pandangan {label}.");
-                            }
-                        }
-                        ui.separator();
-                        if ui.button("Undo").clicked() {
-                            if history.undo(scene) {
-                                changed = true;
-                                *status = "Undo.".into();
-                            } else {
-                                *status = "Tidak ada yang bisa di-undo.".into();
-                            }
-                        }
-                    });
-                });
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(*file_open, "File")
+                    .on_hover_text("Ekspor, impor, slot proyek")
+                    .clicked()
+                {
+                    *file_open = !*file_open;
+                }
+                if landscape {
+                    ui.separator();
+                    header_tools(
+                        ui,
+                        scene,
+                        history,
+                        gizmo_mode,
+                        yaw,
+                        pitch,
+                        distance,
+                        target,
+                        status,
+                        &mut changed,
+                    );
+                } else {
+                    ui.separator();
+                    ui.selectable_value(mode, Mode::Object, "Objek");
+                    ui.selectable_value(mode, Mode::Sculpt, "Sculpt");
+                    ui.selectable_value(mode, Mode::Paint, "Paint");
+                    // "Pose", bukan "Pose/Animasi": label panjang
+                    // mendorong "Render" keluar layar portrait.
+                    ui.selectable_value(mode, Mode::Pose, "Pose");
+                    ui.selectable_value(mode, Mode::Render, "Render");
+                }
+            });
             if !landscape {
+                ui.horizontal(|ui| {
+                    header_tools(
+                        ui,
+                        scene,
+                        history,
+                        gizmo_mode,
+                        yaw,
+                        pitch,
+                        distance,
+                        target,
+                        status,
+                        &mut changed,
+                    );
+                });
                 ui.add(
                     egui::Label::new(egui::RichText::new(&*status).small()).truncate(),
                 );
@@ -4052,24 +4121,27 @@ mod tests {
             assert!(closed.top_max + closed.bottom_max <= h * 0.60 + 1e-4 || h < 400.0, "{h} {closed:?}");
         }
         // Angka konkret portrait ~873dp (screenshot Pova 7).
+        // Header dua baris v1.4.1 dapat jatah tetap 132dp, panel
+        // bawah mengambil sisa anggaran 60%.
         let layout = panel_layout(873.0, true);
-        assert!((layout.bottom_max - 392.85).abs() < 0.01);
-        assert!((layout.top_max - 130.95).abs() < 0.01);
+        assert!((layout.bottom_max - 391.8).abs() < 0.01);
+        assert!((layout.top_max - 132.0).abs() < 0.01);
         assert!((layout.viewport_min - 349.2).abs() < 0.01);
     }
 
     #[test]
     fn file_menu_overlay_always_visible_on_screen() {
         // Portrait HP (393x873), landscape pendek, dan layar sempit:
-        // overlay menu File harus utuh di dalam layar, di bawah bar
-        // atas (inset 28 + baris mode 36), dan tidak menutupi header
+        // overlay menu File harus utuh di dalam layar, di bawah
+        // header (portrait dua baris ~140dp, landscape ~64dp), dan
+        // tidak menutupi header
         // panel bawah di dasar layar.
         for (w, h) in [(393.0, 873.0), (873.0, 393.0), (320.0, 568.0), (1080.0, 800.0)] {
             let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h));
             let menu = file_menu_rect(screen);
             assert!(menu.left() >= screen.left() + 7.0, "{w}x{h} {menu:?}");
             assert!(menu.right() <= screen.right() - 7.0, "{w}x{h} {menu:?}");
-            assert!(menu.top() >= 28.0 + 36.0, "{w}x{h} {menu:?}");
+            assert!(menu.top() >= if w > h { 64.0 } else { 140.0 }, "{w}x{h} {menu:?}");
             assert!(menu.bottom() <= screen.bottom() - 64.0 + 0.01 || h < 300.0, "{w}x{h} {menu:?}");
             assert!(menu.width() >= 160.0 && menu.width() <= 380.0, "{w}x{h} {menu:?}");
             // Cukup tinggi untuk tombol-tombol besar tanpa scroll di HP.
@@ -4083,7 +4155,8 @@ mod tests {
             egui::vec2(393.0, 873.0),
         ));
         assert!((menu.width() - 377.0).abs() < 0.01, "{menu:?}");
-        assert!((menu.top() - 88.0).abs() < 0.01, "{menu:?}");
+        // Di bawah header portrait dua baris v1.4.1.
+        assert!((menu.top() - 140.0).abs() < 0.01, "{menu:?}");
     }
 
     #[test]
@@ -4223,8 +4296,12 @@ mod tests {
         assert_eq!(pitch, 0.0);
         let (_, pitch, _, _) = view_preset(ViewPreset::Top);
         assert!(pitch > 1.4 && pitch <= 1.45, "atas tanpa singularitas");
-        // Perspektif = sudut awal App.
+        // Perspektif = sudut awal App; aplikasi mulai di mode Objek
+        // (v1.4.1, ala Blender) dengan kamera cukup jauh sehingga
+        // sphere awal tidak memenuhi viewport portrait.
         let app = App::default();
+        assert!(app.mode == Mode::Object);
+        assert!(app.distance >= 6.0, "jarak awal {}", app.distance);
         let (yaw, pitch, dist, target) = view_preset(ViewPreset::Perspective);
         assert_eq!((yaw, pitch, dist), (app.yaw, app.pitch, app.distance));
         assert_eq!(target, app.target);
