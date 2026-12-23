@@ -148,6 +148,138 @@ pub fn uv_sphere(radius: f32, segments: u32, rings: u32) -> Mesh {
     mesh
 }
 
+/// Cylinder berpusat di origin, sumbu Y, dengan tutup atas/bawah.
+/// Normal sisi radial (halus), normal tutup datar.
+pub fn cylinder(radius: f32, height: f32, segments: u32) -> Mesh {
+    assert!(segments >= 3, "segments minimal 3");
+    let h = height / 2.0;
+    let mut mesh = Mesh::new();
+    // Sisi: dua ring (bawah, atas), jahitan diduplikat seperti sphere.
+    for (y, _) in [(-h, 0), (h, 1)] {
+        for seg in 0..=segments {
+            let theta = std::f32::consts::TAU * seg as f32 / segments as f32;
+            let (sin, cos) = theta.sin_cos();
+            mesh.vertices.push(Vertex {
+                position: [radius * cos, y, radius * sin],
+                normal: [cos, 0.0, sin],
+            });
+        }
+    }
+    let cols = segments + 1;
+    for seg in 0..segments {
+        let (a, b) = (seg, seg + cols);
+        mesh.indices
+            .extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+    }
+    // Tutup: kipas segitiga dari pusat, ring diduplikat (normal datar).
+    for (y, normal, flip) in [(h, [0.0, 1.0, 0.0], false), (-h, [0.0, -1.0, 0.0], true)] {
+        let center = mesh.vertices.len() as u32;
+        mesh.vertices.push(Vertex {
+            position: [0.0, y, 0.0],
+            normal,
+        });
+        let ring = mesh.vertices.len() as u32;
+        for seg in 0..=segments {
+            let theta = std::f32::consts::TAU * seg as f32 / segments as f32;
+            let (sin, cos) = theta.sin_cos();
+            mesh.vertices.push(Vertex {
+                position: [radius * cos, y, radius * sin],
+                normal,
+            });
+        }
+        for seg in 0..segments {
+            let (a, b) = (ring + seg, ring + seg + 1);
+            if flip {
+                mesh.indices.extend_from_slice(&[center, a, b]);
+            } else {
+                mesh.indices.extend_from_slice(&[center, b, a]);
+            }
+        }
+    }
+    mesh
+}
+
+/// Cone berpusat di origin, sumbu Y: alas lingkaran di -h, puncak di +h.
+/// Normal sisi miring mengikuti kemiringan dinding.
+pub fn cone(radius: f32, height: f32, segments: u32) -> Mesh {
+    assert!(segments >= 3, "segments minimal 3");
+    let h = height / 2.0;
+    // Normal dinding: komponen radial sebanding height, komponen Y radius.
+    let slope = normalize([height, radius, 0.0]);
+    let mut mesh = Mesh::new();
+    // Sisi: ring alas + puncak diduplikat per segmen (normal beda arah).
+    for seg in 0..=segments {
+        let theta = std::f32::consts::TAU * seg as f32 / segments as f32;
+        let (sin, cos) = theta.sin_cos();
+        mesh.vertices.push(Vertex {
+            position: [radius * cos, -h, radius * sin],
+            normal: [slope[0] * cos, slope[1], slope[0] * sin],
+        });
+    }
+    for seg in 0..=segments {
+        let theta = std::f32::consts::TAU * seg as f32 / segments as f32;
+        let (sin, cos) = theta.sin_cos();
+        mesh.vertices.push(Vertex {
+            position: [0.0, h, 0.0],
+            normal: [slope[0] * cos, slope[1], slope[0] * sin],
+        });
+    }
+    let cols = segments + 1;
+    for seg in 0..segments {
+        let (a, b) = (seg, seg + cols);
+        mesh.indices
+            .extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+    }
+    // Tutup alas: kipas menghadap bawah.
+    let center = mesh.vertices.len() as u32;
+    mesh.vertices.push(Vertex {
+        position: [0.0, -h, 0.0],
+        normal: [0.0, -1.0, 0.0],
+    });
+    let ring = mesh.vertices.len() as u32;
+    for seg in 0..=segments {
+        let theta = std::f32::consts::TAU * seg as f32 / segments as f32;
+        let (sin, cos) = theta.sin_cos();
+        mesh.vertices.push(Vertex {
+            position: [radius * cos, -h, radius * sin],
+            normal: [0.0, -1.0, 0.0],
+        });
+    }
+    for seg in 0..segments {
+        mesh.indices
+            .extend_from_slice(&[center, ring + seg, ring + seg + 1]);
+    }
+    mesh
+}
+
+/// Plane grid di bidang XZ menghadap +Y, berpusat di origin.
+/// `segments` subdivisi per sisi supaya bisa di-sculpt.
+pub fn plane(size: f32, segments: u32) -> Mesh {
+    assert!(segments >= 1, "segments minimal 1");
+    let mut mesh = Mesh::new();
+    for row in 0..=segments {
+        for col in 0..=segments {
+            let x = -size / 2.0 + size * col as f32 / segments as f32;
+            let z = -size / 2.0 + size * row as f32 / segments as f32;
+            mesh.vertices.push(Vertex {
+                position: [x, 0.0, z],
+                normal: [0.0, 1.0, 0.0],
+            });
+        }
+    }
+    let cols = segments + 1;
+    for row in 0..segments {
+        for col in 0..segments {
+            let a = row * cols + col;
+            let b = a + cols;
+            // Winding berlawanan jarum jam dilihat dari atas (+Y).
+            mesh.indices
+                .extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+        }
+    }
+    mesh
+}
+
 pub fn dot(a: Vec3, b: Vec3) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -156,7 +288,17 @@ fn scale_vec(v: Vec3, s: f32) -> Vec3 {
     [v[0] * s, v[1] * s, v[2] * s]
 }
 
-/// Satu objek di scene: mesh lokal + transform dunia.
+/// Preset warna material sederhana: (nama, RGB 0..1).
+pub const COLOR_PRESETS: [(&str, Vec3); 6] = [
+    ("Tanah liat", [0.85, 0.55, 0.35]),
+    ("Biru", [0.45, 0.65, 0.85]),
+    ("Hijau", [0.55, 0.8, 0.5]),
+    ("Ungu", [0.8, 0.6, 0.85]),
+    ("Merah", [0.85, 0.35, 0.35]),
+    ("Abu", [0.75, 0.75, 0.75]),
+];
+
+/// Satu objek di scene: mesh lokal + transform dunia + warna material.
 /// `rotation` radian Euler XYZ (diterapkan X, lalu Y, lalu Z).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Object {
@@ -165,6 +307,7 @@ pub struct Object {
     pub position: Vec3,
     pub rotation: Vec3,
     pub scale: Vec3,
+    pub color: Vec3,
 }
 
 impl Object {
@@ -175,6 +318,7 @@ impl Object {
             position: [0.0; 3],
             rotation: [0.0; 3],
             scale: [1.0; 3],
+            color: COLOR_PRESETS[0].1,
         }
     }
 }
@@ -214,7 +358,10 @@ impl Scene {
 
     fn add(&mut self, base: &str, mesh: Mesh) {
         let name = self.unique_name(base);
-        self.objects.push(Object::new(name, mesh));
+        let mut obj = Object::new(name, mesh);
+        // Warna awal bergiliran preset supaya objek baru langsung terbedakan.
+        obj.color = COLOR_PRESETS[self.objects.len() % COLOR_PRESETS.len()].1;
+        self.objects.push(obj);
         self.active = self.objects.len() - 1;
     }
 
@@ -224,6 +371,30 @@ impl Scene {
 
     pub fn add_sphere(&mut self) {
         self.add("Sphere", uv_sphere(1.0, 48, 32));
+    }
+
+    pub fn add_cylinder(&mut self) {
+        self.add("Cylinder", cylinder(0.7, 1.6, 32));
+    }
+
+    pub fn add_cone(&mut self) {
+        self.add("Cone", cone(0.8, 1.6, 32));
+    }
+
+    pub fn add_plane(&mut self) {
+        self.add("Plane", plane(2.2, 16));
+    }
+
+    /// Tambah mesh dari luar sebagai objek aktif.
+    pub fn add_mesh(&mut self, base: &str, mesh: Mesh) {
+        self.add(base, mesh);
+    }
+
+    /// Tambah objek hasil impor (nama dibuat unik, warna dipertahankan).
+    pub fn add_imported(&mut self, mut obj: Object) {
+        obj.name = self.unique_name(&obj.name.clone());
+        self.objects.push(obj);
+        self.active = self.objects.len() - 1;
     }
 
     /// Hapus objek aktif; objek terakhir tidak pernah dihapus.
@@ -253,6 +424,8 @@ pub enum Brush {
     Draw,
     Smooth,
     Grab,
+    Inflate,
+    Flatten,
 }
 
 /// Raycast segitiga dua sisi (Möller–Trumbore). Mengembalikan
@@ -294,10 +467,26 @@ fn falloff(distance: f32, radius: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Rata-rata normal vertex dalam radius brush, terbobot falloff.
+/// Dipakai Draw/Flatten sebagai arah permukaan di titik sentuh.
+fn brush_normal(mesh: &Mesh, center: Vec3, radius: f32) -> Vec3 {
+    let mut sum = [0.0; 3];
+    for v in &mesh.vertices {
+        let f = falloff(length(sub(v.position, center)), radius);
+        if f > 0.0 {
+            sum = add(sum, scale_vec(v.normal, f));
+        }
+    }
+    normalize(sum)
+}
+
 /// Sculpt di ruang lokal mesh. `center`/`radius`/`strength` satuan lokal.
-/// Draw: geser sepanjang normal (strength boleh negatif).
+/// Draw: geser sepanjang normal permukaan rata-rata (strength boleh negatif).
 /// Smooth: tarik ke rata-rata tetangga topologis, strength 0..1.
-/// Grab: geser sebesar `grab_delta`. Normal dihitung ulang di akhir.
+/// Grab: geser sebesar `grab_delta`.
+/// Inflate: geser sepanjang normal tiap vertex (mengembang, strength boleh negatif).
+/// Flatten: proyeksikan ke bidang singgung di `center`, strength 0..1.
+/// Normal dihitung ulang di akhir.
 pub fn sculpt(
     mesh: &mut Mesh,
     center: Vec3,
@@ -311,10 +500,35 @@ pub fn sculpt(
     }
     match brush {
         Brush::Draw => {
+            let dir = brush_normal(mesh, center, radius);
+            if length(dir) > 0.0 {
+                for v in &mut mesh.vertices {
+                    let f = falloff(length(sub(v.position, center)), radius);
+                    if f > 0.0 {
+                        v.position = add(v.position, scale_vec(dir, strength * f));
+                    }
+                }
+            }
+        }
+        Brush::Inflate => {
             for v in &mut mesh.vertices {
                 let f = falloff(length(sub(v.position, center)), radius);
                 if f > 0.0 {
                     v.position = add(v.position, scale_vec(v.normal, strength * f));
+                }
+            }
+        }
+        Brush::Flatten => {
+            let n = brush_normal(mesh, center, radius);
+            if length(n) > 0.0 {
+                let strength = strength.clamp(0.0, 1.0);
+                for v in &mut mesh.vertices {
+                    let f = falloff(length(sub(v.position, center)), radius);
+                    if f > 0.0 {
+                        // Jarak bertanda ke bidang singgung di center.
+                        let d = dot(sub(v.position, center), n);
+                        v.position = sub(v.position, scale_vec(n, d * strength * f));
+                    }
                 }
             }
         }
@@ -415,6 +629,19 @@ pub fn export_obj(scene: &Scene) -> String {
     let mut offset = 0u32;
     for obj in &scene.objects {
         out.push_str(&format!("o {}\n", obj.name));
+        // Warna material sederhana: komentar yang bisa dibaca ulang impor
+        // kita + usemtl bernama hex (tanpa .mtl, Blender mengabaikannya
+        // dengan aman bila materialnya tidak ada).
+        let c = obj.color;
+        out.push_str(&format!(
+            "# taliat3d-color {:.6} {:.6} {:.6}\nusemtl taliat3d_{:02x}{:02x}{:02x}\n",
+            c[0],
+            c[1],
+            c[2],
+            (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ));
         for v in &obj.mesh.vertices {
             let p = transform_point(obj, v.position);
             out.push_str(&format!("v {:.6} {:.6} {:.6}\n", p[0], p[1], p[2]));
@@ -449,6 +676,7 @@ pub fn save_project(scene: &Scene) -> String {
             ("position", obj.position),
             ("rotation", obj.rotation),
             ("scale", obj.scale),
+            ("color", obj.color),
         ] {
             out.push_str(&format!("{label} {:?} {:?} {:?}\n", v[0], v[1], v[2]));
         }
@@ -533,8 +761,23 @@ pub fn load_project(text: &str) -> Result<Scene, String> {
         let position = parse_vec3(next_line(&mut lines, "position")?, "position")?;
         let rotation = parse_vec3(next_line(&mut lines, "rotation")?, "rotation")?;
         let scale = parse_vec3(next_line(&mut lines, "scale")?, "scale")?;
+        // Baris color opsional: file lama (v0.1) langsung "vertices ...".
+        // Tanpa color, pakai preset bergiliran seperti tampilan v0.1.
+        let after_scale = next_line(&mut lines, "color/vertices")?;
+        let (color, vertices_line) = if after_scale.starts_with("color") {
+            let c = parse_vec3(after_scale, "color")?;
+            (
+                [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)],
+                next_line(&mut lines, "vertices")?,
+            )
+        } else {
+            (
+                COLOR_PRESETS[objects.len() % COLOR_PRESETS.len()].1,
+                after_scale,
+            )
+        };
 
-        let vertex_count = parse_usize(next_line(&mut lines, "vertices")?, "vertices")?;
+        let vertex_count = parse_usize(vertices_line, "vertices")?;
         if vertex_count > MAX_VERTICES_PER_OBJECT {
             return Err(format!("vertex melebihi batas {MAX_VERTICES_PER_OBJECT}"));
         }
@@ -590,6 +833,7 @@ pub fn load_project(text: &str) -> Result<Scene, String> {
             position,
             rotation,
             scale,
+            color,
         });
     }
     if objects.is_empty() {
@@ -599,6 +843,111 @@ pub fn load_project(text: &str) -> Result<Scene, String> {
         return Err("indeks active di luar jangkauan".into());
     }
     Ok(Scene { objects, active })
+}
+
+/// Impor Wavefront OBJ dasar: `v` + `f` segitiga/poligon (fan),
+/// indeks `a`, `a/b`, `a/b/c`, `a//c`, dan indeks negatif relatif.
+/// Material/UV/normal diabaikan kecuali komentar `# taliat3d-color`
+/// dari ekspor kita sendiri. Normal dihitung ulang. Semua objek di file
+/// digabung jadi satu mesh; nama dari baris `o` pertama bila ada.
+/// Batas & validasi NaN/inf sama seperti load_project.
+pub fn import_obj(text: &str) -> Result<Object, String> {
+    let mut positions: Vec<Vec3> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut name: Option<String> = None;
+    let mut color: Option<Vec3> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        let mut parts = line.split_whitespace();
+        match parts.next() {
+            Some("v") => {
+                if positions.len() >= MAX_VERTICES_PER_OBJECT {
+                    return Err(format!("vertex melebihi batas {MAX_VERTICES_PER_OBJECT}"));
+                }
+                let nums: Vec<f32> = parts
+                    .take(3)
+                    .map(|t| t.parse::<f32>())
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| format!("baris v rusak: {line:?}"))?;
+                if nums.len() != 3 || nums.iter().any(|n| !n.is_finite()) {
+                    return Err(format!("baris v rusak: {line:?}"));
+                }
+                positions.push([nums[0], nums[1], nums[2]]);
+            }
+            Some("f") => {
+                let mut face: Vec<u32> = Vec::new();
+                for token in parts {
+                    let head = token.split('/').next().unwrap_or("");
+                    let raw: i64 = head
+                        .parse()
+                        .map_err(|_| format!("baris f rusak: {line:?}"))?;
+                    // Indeks OBJ 1-based; negatif relatif dari vertex terakhir.
+                    let idx = if raw > 0 {
+                        raw - 1
+                    } else if raw < 0 {
+                        positions.len() as i64 + raw
+                    } else {
+                        return Err(format!("indeks f nol: {line:?}"));
+                    };
+                    if idx < 0 || idx as usize >= positions.len() {
+                        return Err(format!("indeks f di luar jangkauan: {line:?}"));
+                    }
+                    face.push(idx as u32);
+                }
+                if face.len() < 3 {
+                    return Err(format!("face kurang dari 3 vertex: {line:?}"));
+                }
+                if indices.len() + (face.len() - 2) * 3 > MAX_INDICES_PER_OBJECT {
+                    return Err(format!("index melebihi batas {MAX_INDICES_PER_OBJECT}"));
+                }
+                for i in 1..face.len() - 1 {
+                    indices.extend_from_slice(&[face[0], face[i], face[i + 1]]);
+                }
+            }
+            Some("o") if name.is_none() => {
+                let candidate = line[1..].trim();
+                if !candidate.is_empty() && candidate.len() <= MAX_NAME_BYTES {
+                    name = Some(candidate.to_string());
+                }
+            }
+            Some("#") if color.is_none() => {
+                if let Some(rest) = line.strip_prefix("# taliat3d-color") {
+                    let nums: Vec<f32> = rest
+                        .split_whitespace()
+                        .take(3)
+                        .filter_map(|t| t.parse::<f32>().ok())
+                        .collect();
+                    if nums.len() == 3 && nums.iter().all(|n| n.is_finite()) {
+                        color = Some([
+                            nums[0].clamp(0.0, 1.0),
+                            nums[1].clamp(0.0, 1.0),
+                            nums[2].clamp(0.0, 1.0),
+                        ]);
+                    }
+                }
+            }
+            _ => {} // vn/vt/usemtl/mtllib/s/g/komentar lain: abaikan
+        }
+    }
+    if positions.is_empty() || indices.is_empty() {
+        return Err("OBJ tanpa vertex/face yang bisa diimpor".into());
+    }
+    let mut mesh = Mesh {
+        vertices: positions
+            .into_iter()
+            .map(|position| Vertex {
+                position,
+                normal: [0.0; 3],
+            })
+            .collect(),
+        indices,
+    };
+    mesh.recompute_normals();
+    let mut obj = Object::new(name.unwrap_or_else(|| "Impor".into()), mesh);
+    if let Some(c) = color {
+        obj.color = c;
+    }
+    Ok(obj)
 }
 
 /// Riwayat undo: snapshot scene sebelum perubahan, cap 30.
@@ -957,5 +1306,182 @@ mod tests {
             };
             assert!(load_project(&vertex_only).is_err(), "vertex saja {bad}");
         }
+    }
+
+    #[test]
+    fn new_primitives_counts_normals_winding() {
+        // cylinder: sisi 2*(s+1) + 2 tutup*(1+s+1); segitiga sisi 2s + tutup 2s
+        let cyl = cylinder(0.7, 1.6, 32);
+        assert_eq!(cyl.vertices.len(), 2 * 33 + 2 * 34);
+        assert_eq!(cyl.triangle_count(), 4 * 32);
+        // cone: alas s+1 + puncak s+1 + tutup 1+s+1;
+        // segitiga sisi 2 per segmen (satu degenerat di puncak) + tutup s.
+        let con = cone(0.8, 1.6, 32);
+        assert_eq!(con.vertices.len(), 33 + 33 + 34);
+        assert_eq!(con.triangle_count(), 3 * 32);
+        let pl = plane(2.2, 16);
+        assert_eq!(pl.vertices.len(), 17 * 17);
+        assert_eq!(pl.triangle_count(), 16 * 16 * 2);
+        for m in [&cyl, &con, &pl] {
+            assert!(m.indices.iter().all(|&i| (i as usize) < m.vertices.len()));
+            for v in &m.vertices {
+                assert_approx(length(v.normal), 1.0);
+                assert!(v.position.iter().all(|c| c.is_finite()));
+            }
+            // Winding menghadap keluar (plane: ke atas).
+            for tri in m.indices.chunks_exact(3) {
+                let p: Vec<Vec3> = tri.iter().map(|&i| m.vertices[i as usize].position).collect();
+                let face = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+                if length(face) < 1e-6 {
+                    continue;
+                }
+                let avg = tri.iter().fold([0.0; 3], |acc, &i| add(acc, m.vertices[i as usize].normal));
+                assert!(dot(face, avg) > 0.0, "winding salah: {tri:?}");
+            }
+        }
+        // Batas ukuran masuk akal.
+        assert!(cyl.vertices.iter().all(|v| v.position[1].abs() <= 0.8 + 1e-6));
+        assert!(con.vertices.iter().any(|v| (v.position[1] - 0.8).abs() < 1e-6));
+        assert!(pl.vertices.iter().all(|v| v.position[1] == 0.0));
+    }
+
+    #[test]
+    fn scene_add_new_primitives() {
+        let mut scene = Scene::new();
+        scene.add_cylinder();
+        scene.add_cone();
+        scene.add_plane();
+        scene.add_plane();
+        let names: Vec<&str> = scene.objects.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["Sphere", "Cylinder", "Cone", "Plane", "Plane2"]);
+        assert_eq!(scene.active, 4);
+    }
+
+    #[test]
+    fn sculpt_inflate_expands_along_normals() {
+        let mut m = uv_sphere(1.0, 48, 32);
+        let top = nearest_vertex(&m, [0.0, 0.0, 1.0]);
+        let side = nearest_vertex(&m, [0.5, 0.0, 0.866]);
+        let side_dir_before = normalize(m.vertices[side].position);
+        sculpt(&mut m, [0.0, 0.0, 1.0], 0.9, 0.2, Brush::Inflate, [0.0; 3]);
+        assert!(length(m.vertices[top].position) > 1.15);
+        // Vertex miring bergerak sepanjang normalnya sendiri: arah dari
+        // pusat hampir tidak berubah, jaraknya bertambah.
+        assert!(length(m.vertices[side].position) > 1.02);
+        let side_dir_after = normalize(m.vertices[side].position);
+        for i in 0..3 {
+            assert!((side_dir_after[i] - side_dir_before[i]).abs() < 0.02);
+        }
+        // Inflate negatif mengempiskan.
+        let mut m2 = uv_sphere(1.0, 48, 32);
+        sculpt(&mut m2, [0.0, 0.0, 1.0], 0.6, -0.2, Brush::Inflate, [0.0; 3]);
+        assert!(length(m2.vertices[top].position) < 0.85);
+    }
+
+    #[test]
+    fn sculpt_flatten_levels_to_tangent_plane() {
+        let mut m = uv_sphere(1.0, 48, 32);
+        // Tonjolan di kutub +Z, lalu ratakan di bidang singgung z=1.
+        sculpt(&mut m, [0.0, 0.0, 1.0], 0.5, 0.3, Brush::Draw, [0.0; 3]);
+        let top = nearest_vertex(&m, [0.0, 0.0, 1.3]);
+        assert!(m.vertices[top].position[2] > 1.2);
+        sculpt(&mut m, [0.0, 0.0, 1.0], 1.5, 1.0, Brush::Flatten, [0.0; 3]);
+        assert!(
+            (m.vertices[top].position[2] - 1.0).abs() < 0.05,
+            "z={}",
+            m.vertices[top].position[2]
+        );
+        // Sisi jauh tidak berubah.
+        let bottom = nearest_vertex(&m, [0.0, 0.0, -1.0]);
+        assert!((length(m.vertices[bottom].position) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn color_roundtrip_and_old_file_compat() {
+        let mut scene = Scene::new();
+        scene.add_cube();
+        scene.objects[0].color = [0.1, 0.2, 0.3];
+        scene.objects[1].color = COLOR_PRESETS[4].1;
+        let saved = save_project(&scene);
+        let loaded = load_project(&saved).expect("roundtrip warna");
+        assert_eq!(loaded.objects, scene.objects);
+        // File lama tanpa baris color tetap terbaca, warna preset bergiliran.
+        let old: String = saved
+            .lines()
+            .filter(|l| !l.starts_with("color "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let loaded_old = load_project(&old).expect("file lama harus terbaca");
+        assert_eq!(loaded_old.objects.len(), 2);
+        assert_eq!(loaded_old.objects[0].color, COLOR_PRESETS[0].1);
+        assert_eq!(loaded_old.objects[1].color, COLOR_PRESETS[1].1);
+        assert_eq!(loaded_old.objects[0].mesh, scene.objects[0].mesh);
+        // Warna NaN ditolak.
+        let bad = saved.replacen("color 0.1 0.2 0.3", "color NaN 0.2 0.3", 1);
+        assert!(load_project(&bad).is_err());
+    }
+
+    #[test]
+    fn export_obj_includes_color() {
+        let mut scene = Scene::new();
+        scene.objects[0].color = [1.0, 0.0, 0.5];
+        let obj = export_obj(&scene);
+        assert!(obj.contains("# taliat3d-color 1.000000 0.000000 0.500000"), "{obj:.200}");
+        assert!(obj.contains("usemtl taliat3d_ff0080"));
+    }
+
+    #[test]
+    fn import_obj_basic_quad_slash_negative() {
+        // Quad (fan -> 2 segitiga), indeks slash, dan indeks negatif.
+        let text = "\
+# komentar
+o Kotak Saya
+mtllib x.mtl
+v 0 0 0
+v 1 0 0
+v 1 1 0
+v 0 1 0
+vt 0 0
+vn 0 0 1
+usemtl apa
+f 1/1/1 2/1/1 3/1/1 4/1/1
+f -4//1 -2//1 -1//1
+";
+        let obj = import_obj(text).expect("impor harus berhasil");
+        assert_eq!(obj.name, "Kotak Saya");
+        assert_eq!(obj.mesh.vertices.len(), 4);
+        assert_eq!(obj.mesh.triangle_count(), 3);
+        // Normal hasil hitung ulang menghadap +Z.
+        assert!(obj.mesh.vertices[0].normal[2] > 0.9);
+    }
+
+    #[test]
+    fn import_obj_roundtrip_export() {
+        let mut scene = Scene::new();
+        scene.objects[0].color = [0.25, 0.5, 0.75];
+        let exported = export_obj(&scene);
+        let obj = import_obj(&exported).expect("ekspor sendiri harus bisa diimpor");
+        assert_eq!(obj.name, "Sphere");
+        assert_eq!(obj.mesh.vertices.len(), scene.objects[0].mesh.vertices.len());
+        assert_eq!(obj.mesh.triangle_count(), scene.objects[0].mesh.triangle_count());
+        for i in 0..3 {
+            assert!((obj.color[i] - [0.25, 0.5, 0.75][i]).abs() < 1e-5);
+        }
+        // Tambah ke scene: nama dibuat unik, warna dipertahankan.
+        scene.add_imported(obj);
+        assert_eq!(scene.objects[1].name, "Sphere2");
+        assert_eq!(scene.active, 1);
+    }
+
+    #[test]
+    fn import_obj_rejects_bad_input() {
+        assert!(import_obj("").is_err());
+        assert!(import_obj("v 0 0 0\n").is_err()); // tanpa face
+        assert!(import_obj("v NaN 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").is_err());
+        assert!(import_obj("v inf 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").is_err());
+        assert!(import_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 99\n").is_err());
+        assert!(import_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2\n").is_err());
+        assert!(import_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n").is_err());
+        assert!(import_obj("v 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").is_err());
     }
 }
