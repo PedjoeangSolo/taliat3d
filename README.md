@@ -5,11 +5,10 @@ Aplikasi Android modeling + sculpting 3D di HP, full Rust — singkatan dari
 kelas Helio G99. Hasil kerja bisa diekspor (OBJ) dan dilanjutkan di
 Blender desktop.
 
-Status: **v0.1 — aplikasi + build APK lewat GitHub Actions**. Inti (scene,
-sculpt, undo, ekspor, simpan/buka) teruji unit test; aplikasi wgpu/egui
-sudah ditulis dan lulus `cargo check` di host. APK arm64 dibangun dan
-diverifikasi di GitHub Actions; rasa sentuhan dan performa di Helio G99
-asli tetap harus dibuktikan di HP.
+Status: **v0.2 — primitive & brush lebih lengkap, warna per objek,
+daftar objek, impor OBJ**. v0.1 sudah dites normal di Tecno Pova 7 4G
+(Android 16); APK arm64 dibangun dan diverifikasi di GitHub Actions,
+termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
 
 ## Download & install APK
 
@@ -22,27 +21,37 @@ asli tetap harus dibuktikan di HP.
 
 ## Cara pakai dasar
 
-- **Mode Sculpt** (awal): usap satu jari di sphere untuk membentuk.
-  Brush: Draw (menonjolkan), Smooth (menghaluskan), Grab (menarik).
+- **Mode Sculpt** (awal): usap satu jari di objek untuk membentuk.
+  Brush: Draw (menonjolkan searah permukaan), Smooth (menghaluskan),
+  Grab (menarik), Inflate (mengembang sepanjang normal),
+  Flatten (meratakan ke bidang singgung).
   Atur ukuran & kekuatan brush dengan slider bawah.
 - **Dua jari**: orbit + pinch zoom, di mode apa pun.
 - **Mode Objek**: satu jari orbit; slider bawah untuk geser/putar/skala
   objek aktif.
-- **+ Sphere / + Cube**, **Ganti objek**, **Hapus** di panel bawah.
-  Objek aktif tampil lebih terang.
+- **+ Sphere / + Cube / + Cylinder / + Cone / + Plane**, **Ganti objek**,
+  **Hapus** di panel bawah. Objek aktif tampil lebih terang.
+- **Daftar objek** di panel bawah: tap nama objek untuk menjadikannya aktif.
+- **Warna**: preset material sekali tap untuk objek aktif; tersimpan di
+  file proyek dan ikut ekspor OBJ (komentar `taliat3d-color` + `usemtl`).
 - **Undo** di panel atas (riwayat sampai 30 langkah).
-- **Ekspor OBJ**: menyimpan `taliat3d.obj`; **Simpan/Buka**:
+- **Ekspor OBJ**: menyimpan `taliat3d.obj`; **Impor OBJ**: membaca
+  `taliat3d.obj` dari folder yang sama menjadi objek baru (vertex+face,
+  material/UV diabaikan, semua objek di file digabung jadi satu);
+  **Simpan/Buka**:
   `taliat3d-project.txt`. Aplikasi mencoba folder
   `Download/Taliat3D` dulu; bila ditolak Android (scoped storage),
   jatuh ke `Android/data/com.pedjoeangsolo.taliat3d/files/Taliat3D`.
   Path persisnya selalu ditampilkan di panel atas setelah berhasil/gagal.
 
-## Batasan v0.1
+## Batasan v0.2
 
-- Hanya sphere & cube; belum ada cylinder/plane/cone, subdivisi/remesh.
-- Transform lewat slider, belum gizmo sentuh; belum ada daftar objek visual.
-- Belum ada material/warna per objek, tekstur/UV, edit mode, impor OBJ,
+- Primitive sphere/cube/cylinder/cone/plane; belum subdivisi/remesh,
+  jadi sculpt di cube/cylinder/cone terasa kasar (vertex sedikit).
+- Transform lewat slider, belum gizmo sentuh.
+- Warna material preset saja; belum tekstur/UV, edit mode,
   rigging, animasi, render realistis.
+- Impor OBJ dasar: hanya vertex+face, satu objek gabungan per file.
 - Nama file ekspor/proyek tetap (menimpa file sebelumnya).
 - Satu APK arm64 saja (HP 64-bit); emulator x86_64 hanya untuk smoke test CI.
 
@@ -55,9 +64,11 @@ dan brush. Clean-room: tidak ada kode, aset, atau ikon mereka yang disalin.
 
 ## Struktur
 
-- `crates/core` (`taliat3d-core`) — mesh, primitive cube & UV sphere,
-  scene/objek, raycast, brush sculpt (Draw/Smooth/Grab), undo, ekspor OBJ,
-  simpan/buka proyek. Murni Rust, tanpa dependensi grafis/Android.
+- `crates/core` (`taliat3d-core`) — mesh, primitive (sphere, cube,
+  cylinder, cone, plane), scene/objek + warna, raycast, brush sculpt
+  (Draw/Smooth/Grab/Inflate/Flatten), undo, ekspor/impor OBJ,
+  simpan/buka proyek (file lama tanpa warna tetap terbaca).
+  Murni Rust, tanpa dependensi grafis/Android.
 - `crates/app` (`taliat3d-app`) — aplikasi wgpu + winit + egui;
   `android_main` via android-activity (GameActivity), desktop untuk dev.
 - `android/` — wrapper Gradle minimal (package
@@ -80,13 +91,13 @@ menjalankan smoke test emulator (install, launch, tap/swipe, screenshot,
 logcat) sebagai job terpisah `continue-on-error` — GPU runner bisa tidak
 mendukung wgpu, jadi kegagalan emulator bukan bukti aplikasi rusak di HP.
 
-## Roadmap (di luar v0.1)
+## Roadmap (di luar v0.2)
 
-- Gizmo transform sentuh penuh dan daftar objek visual (ala Prisma3D)
-- Material/warna sederhana per objek
-- Primitive lain: cylinder, plane, cone; subdivisi/remesh
-- Brush tambahan: Inflate, Flatten, Crease (ala Blender)
-- Edit mode vertex/edge/face, impor OBJ, ekspor STL/glTF
+- Gizmo transform sentuh penuh (ala Prisma3D)
+- Subdivisi/remesh supaya sculpt primitive kasar jadi halus
+- Brush Crease dan brush Blender lain
+- Warna bebas (color picker), material lebih kaya
+- Edit mode vertex/edge/face, ekspor STL/glTF
 - Tekstur/UV, rigging, animasi
 
 ## Lisensi
