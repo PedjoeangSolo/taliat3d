@@ -2,7 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application
         android:label="Taliat3D Spike"
-        android:allowBackup="true">
+        android:allowBackup="false">
         <activity
             android:name=".MainActivity"
             android:exported="true"

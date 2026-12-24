@@ -1,9 +1,11 @@
 package com.pedjoeangsolo.taliat3d.spike
 
+import android.view.Surface
+
 /**
  * Jembatan JNI ke crates/ffi (libtaliat3d_ffi.so).
  *
- * Kotlin hanya memegang handle buram (Long); scene dimiliki Rust.
+ * Kotlin hanya memegang handle buram (Long); scene & viewport wgpu dimiliki Rust.
  * Satu panggilan = satu aksi/ringkasan (kasar ber-batch), tidak ada
  * panggilan per-vertex. Nama fungsi harus persis sama dengan simbol
  * Java_com_pedjoeangsolo_taliat3d_spike_NativeBridge_* di Rust.
@@ -44,6 +46,33 @@ object NativeBridge {
 
     /** Vertex baru sesudah remesh, -1 bila ditolak. */
     external fun nativeRemesh(handle: Long): Int
+
+    external fun nativeUndo(handle: Long): Boolean
+    external fun nativeRedo(handle: Long): Boolean
+    external fun nativeDuplicate(handle: Long): Boolean
+    external fun nativeDelete(handle: Long): Boolean
+
+    external fun nativeSculptAt(
+        handle: Long,
+        x: Float,
+        y: Float,
+        width: Int,
+        height: Int,
+        brush: String,
+        radius: Float,
+        strength: Float,
+        symmetryX: Boolean,
+        beginStroke: Boolean,
+    ): Boolean
+
+    external fun nativeOrbit(handle: Long, dx: Float, dy: Float)
+    external fun nativeZoom(handle: Long, scaleFactor: Float)
+
+    /** Pasang SurfaceView ke viewport wgpu; "OK" bila berhasil, selain itu pesan error. */
+    external fun nativeAttachSurface(handle: Long, surface: Surface, width: Int, height: Int): String
+    external fun nativeResizeSurface(handle: Long, width: Int, height: Int)
+    external fun nativeDetachSurface(handle: Long)
+    external fun nativeRender(handle: Long): Boolean
 
     external fun nativeExportObj(handle: Long): String
     external fun nativeSaveProject(handle: Long): String

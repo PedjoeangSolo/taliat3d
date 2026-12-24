@@ -7,19 +7,21 @@ tidak disentuh, dan spike memakai `applicationId`
 
 Yang sudah jalan di spike:
 
+- `SurfaceView` tersambung langsung ke renderer **wgpu** di `crates/ffi`
+  (`ANativeWindow_fromSurface` -> `wgpu::Surface`), dengan orbit 1 jari,
+  pinch zoom 2 jari, dan **mode Sculpt** sentuh (`draw` / `smooth` /
+  `inflate` / `crease` + `Sym X`).
 - `MainActivity` Kotlin dengan panel native: daftar objek (tap = aktif),
-  tombol + Sphere / + Karakter / Subdivide / Remesh, status jumlah vertex.
+  tombol + Sphere / + Karakter / Subdivide / Remesh / Duplikat / Hapus /
+  Undo / Redo, status jumlah vertex.
 - Semua aksi mengubah scene sungguhan di Rust lewat `NativeBridge`
-  (handle buram, API kasar ber-batch).
+  (handle buram, API kasar ber-batch) dan dibangun otomatis di GitHub
+  Actions (artifact `taliat3d-kotlin-spike-apk`).
 
-Yang BELUM (jujur):
+Yang BELUM:
 
-- Viewport masih placeholder `SurfaceView` berwarna + teks status.
-  wgpu menggambar ke surface itu fase berikutnya.
-- Belum ada sculpt sentuh, gizmo, slider transform/warna di UI
-  (fungsi JNI-nya sudah ada), file picker/SAF, atau autosave.
-- APK spike belum terbuild di mesin dev ini (tidak ada Android SDK/NDK
-  lokal); build dibuktikan lewat CI/manual dengan langkah di bawah.
+- Belum ada gizmo, slider ukuran/kekuatan brush & transform/warna di UI
+  (fungsi JNI transform/warna sudah ada), file picker/SAF, atau autosave.
 
 Build manual (butuh Android SDK + NDK + cargo-ndk):
 
