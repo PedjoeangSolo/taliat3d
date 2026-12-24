@@ -56,6 +56,24 @@ impl Camera {
         self.distance = (self.distance / scale_factor).clamp(1.2, 30.0);
     }
 
+    pub fn pan(&mut self, dx: f32, dy: f32) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let eye = self.eye();
+        let forward = normalize(sub(self.target, eye));
+        let right = normalize(cross(forward, [0.0, 1.0, 0.0]));
+        let up = cross(right, forward);
+        let speed = self.distance * 0.002;
+        for i in 0..3 {
+            self.target[i] += (-right[i] * dx + up[i] * dy) * speed;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     pub fn eye(&self) -> Vec3 {
         let cp = self.pitch.cos();
         [
@@ -216,6 +234,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let light = 0.28 + key * 0.72 + fill;
     return vec4<f32>(in.color * u.tint.rgb * light, 1.0);
 }
+
+@fragment
+fn fs_line(in: VsOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.color, 1.0);
+}
 "#;
 
 fn indices_hash(indices: &[u32]) -> u64 {
@@ -281,8 +304,13 @@ pub struct Viewport {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
+    line_pipeline: wgpu::RenderPipeline,
     uniform_layout: wgpu::BindGroupLayout,
     depth_view: wgpu::TextureView,
+    grid_vertices: wgpu::Buffer,
+    grid_count: u32,
+    grid_uniform: wgpu::Buffer,
+    grid_bind_group: wgpu::BindGroup,
     objects: Vec<ObjectGpu>,
     vertex_scratch: Vec<GpuVertex>,
     // Harus di bawah `surface` agar ANativeWindow dilepas sesudah surface.
@@ -430,6 +458,83 @@ impl Viewport {
             cache: None,
         });
 
+        let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("spike line pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: std::slice::from_ref(&vertex_layout),
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_line"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let mut grid: Vec<GpuVertex> = Vec::new();
+        let mut push_line = |a: Vec3, b: Vec3, color: [f32; 3]| {
+            for position in [a, b] {
+                grid.push(GpuVertex {
+                    position,
+                    normal: [0.0, 1.0, 0.0],
+                    color,
+                });
+            }
+        };
+        for i in -5..=5 {
+            let c = if i == 0 { 0.42 } else { 0.24 };
+            push_line([i as f32, 0.0, -5.0], [i as f32, 0.0, 5.0], [c, c, c]);
+            push_line([-5.0, 0.0, i as f32], [5.0, 0.0, i as f32], [c, c, c]);
+        }
+        push_line([0.0, 0.002, 0.0], [2.0, 0.002, 0.0], [0.9, 0.3, 0.3]);
+        push_line([0.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.3, 0.85, 0.35]);
+        push_line([0.0, 0.002, 0.0], [0.0, 0.002, 2.0], [0.35, 0.5, 0.95]);
+        let grid_vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("spike grid"),
+            contents: bytemuck::cast_slice(&grid),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let grid_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("spike grid uniform"),
+            contents: bytemuck::bytes_of(&Uniform {
+                mvp: IDENTITY,
+                model: IDENTITY,
+                tint: [1.0; 4],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let grid_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: grid_uniform.as_entire_binding(),
+            }],
+        });
+
         let depth_view = make_depth(&device, config.width, config.height);
         Ok(Self {
             surface,
@@ -437,8 +542,13 @@ impl Viewport {
             queue,
             config,
             pipeline,
+            line_pipeline,
             uniform_layout,
             depth_view,
+            grid_vertices,
+            grid_count: grid.len() as u32,
+            grid_uniform,
+            grid_bind_group,
             objects: Vec::new(),
             vertex_scratch: Vec::new(),
             _window: window_guard,
@@ -533,6 +643,15 @@ impl Viewport {
             *dirty = false;
         }
         let vp = camera.view_projection(self.config.width, self.config.height);
+        self.queue.write_buffer(
+            &self.grid_uniform,
+            0,
+            bytemuck::bytes_of(&Uniform {
+                mvp: vp,
+                model: IDENTITY,
+                tint: [1.0; 4],
+            }),
+        );
         for (i, (gpu, obj)) in self.objects.iter().zip(&scene.objects).enumerate() {
             let model = model_matrix(obj);
             let bright = if i == scene.active { 1.15 } else { 0.78 };
@@ -587,6 +706,11 @@ impl Viewport {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            pass.set_pipeline(&self.line_pipeline);
+            pass.set_bind_group(0, &self.grid_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.grid_vertices.slice(..));
+            pass.draw(0..self.grid_count, 0..1);
+
             pass.set_pipeline(&self.pipeline);
             for gpu in &self.objects {
                 if gpu.index_count == 0 {
@@ -622,6 +746,11 @@ mod tests {
         assert!((cam.distance - 30.0).abs() < 1e-5);
         cam.zoom(-1.0);
         assert!(cam.distance.is_finite());
+
+        cam.pan(50.0, -30.0);
+        assert!(cam.target.iter().any(|v| v.abs() > 1e-4));
+        cam.reset();
+        assert_eq!(cam.target, [0.0; 3]);
 
         let vp = cam.view_projection(800, 600);
         assert!(vp.iter().flatten().all(|v| v.is_finite()));
