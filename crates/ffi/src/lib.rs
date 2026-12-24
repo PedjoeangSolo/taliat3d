@@ -188,6 +188,77 @@ impl Engine {
         }
     }
 
+    pub fn duplicate_active(&mut self) -> bool {
+        self.history.push(&self.scene);
+        if self.scene.duplicate_active() {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn delete_active(&mut self) -> bool {
+        if self.scene.objects.len() <= 1 {
+            return false;
+        }
+        self.history.push(&self.scene);
+        if self.scene.delete_active() {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Satu titik sapuan sculpt di koordinat layar `(x, y)` pada objek aktif.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sculpt_at(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: u32,
+        height: u32,
+        brush_name: &str,
+        radius: f32,
+        strength: f32,
+        symmetry_x: bool,
+        begin_stroke: bool,
+    ) -> bool {
+        if !x.is_finite() || !y.is_finite() || !radius.is_finite() || !strength.is_finite() {
+            return false;
+        }
+        let brush = match brush_name {
+            "draw" => taliat3d_core::Brush::Draw,
+            "smooth" => taliat3d_core::Brush::Smooth,
+            "inflate" => taliat3d_core::Brush::Inflate,
+            "flatten" => taliat3d_core::Brush::Flatten,
+            "crease" => taliat3d_core::Brush::Crease,
+            "pinch" => taliat3d_core::Brush::Pinch,
+            "clay" => taliat3d_core::Brush::Clay,
+            _ => return false,
+        };
+        let (origin, dir) = self.camera.screen_ray(x, y, width, height);
+        let obj = &self.scene.objects[self.scene.active];
+        let (local_origin, local_dir) = taliat3d_core::inverse_transform_ray(obj, origin, dir);
+        let Some((_, hit)) = taliat3d_core::raycast(&obj.mesh, local_origin, local_dir) else {
+            return false;
+        };
+        if begin_stroke {
+            self.history.push(&self.scene);
+        }
+        let r = radius.clamp(0.05, 2.5);
+        let s = strength.clamp(-1.0, 1.0);
+        let mesh = &mut self.scene.active_mut().mesh;
+        if symmetry_x {
+            taliat3d_core::sculpt_mirrored_x(mesh, hit, r, s, brush, [0.0; 3]);
+        } else {
+            taliat3d_core::sculpt(mesh, hit, r, s, brush, [0.0; 3]);
+        }
+        self.dirty = true;
+        true
+    }
+
     pub fn orbit(&mut self, dx: f32, dy: f32) {
         self.camera.orbit(dx, dy);
     }
@@ -496,15 +567,19 @@ pub extern "system" fn Java_com_pedjoeangsolo_taliat3d_spike_NativeBridge_native
             e.detach_surface();
             #[cfg(target_os = "android")]
             {
-                let vp = Viewport::from_android_surface(
+                match Viewport::from_android_surface(
                     env.get_raw() as *mut std::ffi::c_void,
                     surface.as_raw() as *mut std::ffi::c_void,
                     width.max(1) as u32,
                     height.max(1) as u32,
-                )?;
-                e.viewport = Some(vp);
-                e.dirty = true;
-                Ok(())
+                ) {
+                    Ok(vp) => {
+                        e.viewport = Some(vp);
+                        e.dirty = true;
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
             }
             #[cfg(not(target_os = "android"))]
             {
@@ -514,6 +589,59 @@ pub extern "system" fn Java_com_pedjoeangsolo_taliat3d_spike_NativeBridge_native
         }
     };
     to_jstring(&mut env, &result.map(|_| "OK".to_string()).unwrap_or_else(|e| e))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_pedjoeangsolo_taliat3d_spike_NativeBridge_nativeDuplicate(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jboolean {
+    let ok = engine(handle).map(|e| e.duplicate_active()).unwrap_or(false);
+    if ok { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_pedjoeangsolo_taliat3d_spike_NativeBridge_nativeDelete(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jboolean {
+    let ok = engine(handle).map(|e| e.delete_active()).unwrap_or(false);
+    if ok { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub extern "system" fn Java_com_pedjoeangsolo_taliat3d_spike_NativeBridge_nativeSculptAt(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    x: f32,
+    y: f32,
+    width: jint,
+    height: jint,
+    brush: JString,
+    radius: f32,
+    strength: f32,
+    symmetry_x: jboolean,
+    begin_stroke: jboolean,
+) -> jboolean {
+    let ok = match (engine(handle), from_jstring(&mut env, &brush)) {
+        (Some(e), Some(name)) if width > 0 && height > 0 => e.sculpt_at(
+            x,
+            y,
+            width as u32,
+            height as u32,
+            &name,
+            radius,
+            strength,
+            symmetry_x != JNI_FALSE,
+            begin_stroke != JNI_FALSE,
+        ),
+        _ => false,
+    };
+    if ok { JNI_TRUE } else { JNI_FALSE }
 }
 
 #[no_mangle]
@@ -617,5 +745,26 @@ mod tests {
         e.zoom(1.5);
         // Render tanpa surface harus aman (no-op Ok).
         assert!(e.render().is_ok());
+    }
+
+    #[test]
+    fn sculpt_duplikat_dan_hapus() {
+        let mut e = Engine::new();
+        // Tengah layar (400, 300) menghadap sphere di titik asal -> harus kena.
+        let before = e.scene.objects[0].mesh.vertices.clone();
+        assert!(e.sculpt_at(400.0, 300.0, 800, 600, "draw", 0.5, 0.2, true, true));
+        assert_ne!(e.scene.objects[0].mesh.vertices, before);
+        // Undo mengembalikan posisi sebelum stroke.
+        assert!(e.undo());
+        assert_eq!(e.scene.objects[0].mesh.vertices, before);
+        // Pojok layar meleset dari sphere.
+        assert!(!e.sculpt_at(0.0, 0.0, 800, 600, "draw", 0.5, 0.2, false, true));
+
+        // Duplikat & hapus (objek terakhir tidak bisa dihapus).
+        assert!(!e.delete_active());
+        assert!(e.duplicate_active());
+        assert_eq!(e.objects().len(), 2);
+        assert!(e.delete_active());
+        assert_eq!(e.objects().len(), 1);
     }
 }

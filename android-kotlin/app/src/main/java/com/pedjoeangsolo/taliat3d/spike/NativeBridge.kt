@@ -49,6 +49,21 @@ object NativeBridge {
 
     external fun nativeUndo(handle: Long): Boolean
     external fun nativeRedo(handle: Long): Boolean
+    external fun nativeDuplicate(handle: Long): Boolean
+    external fun nativeDelete(handle: Long): Boolean
+
+    external fun nativeSculptAt(
+        handle: Long,
+        x: Float,
+        y: Float,
+        width: Int,
+        height: Int,
+        brush: String,
+        radius: Float,
+        strength: Float,
+        symmetryX: Boolean,
+        beginStroke: Boolean,
+    ): Boolean
 
     external fun nativeOrbit(handle: Long, dx: Float, dy: Float)
     external fun nativeZoom(handle: Long, scaleFactor: Float)

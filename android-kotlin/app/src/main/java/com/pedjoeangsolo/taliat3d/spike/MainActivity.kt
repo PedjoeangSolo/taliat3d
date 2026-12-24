@@ -31,6 +31,13 @@ class MainActivity : Activity() {
     private var lastX = 0f
     private var lastY = 0f
     private var lastPinchDist = 0f
+    private var sculptMode = false
+    private var activeBrush = "draw"
+    private var symmetryX = true
+    private var strokeStarted = false
+    private lateinit var modeBtn: Button
+    private lateinit var brushBtn: Button
+    private lateinit var symBtn: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -95,15 +102,47 @@ class MainActivity : Activity() {
         root.addView(row1)
 
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row2.addView(button("Undo") {
+        modeBtn = button("Mode: Orbit") {
+            sculptMode = !sculptMode
+            modeBtn.text = if (sculptMode) "Mode: Sculpt" else "Mode: Orbit"
+            statusLine = if (sculptMode) "Sculpt ($activeBrush)" else "Orbit 1 jari"
+            refresh()
+        }
+        val brushes = listOf("draw", "smooth", "inflate", "crease")
+        brushBtn = button("Brush: draw") {
+            val next = (brushes.indexOf(activeBrush) + 1) % brushes.size
+            activeBrush = brushes[next]
+            brushBtn.text = "Brush: $activeBrush"
+            statusLine = "Brush: $activeBrush"
+            refresh()
+        }
+        symBtn = button("Sym X: ON") {
+            symmetryX = !symmetryX
+            symBtn.text = if (symmetryX) "Sym X: ON" else "Sym X: OFF"
+        }
+        row2.addView(modeBtn)
+        row2.addView(brushBtn)
+        row2.addView(symBtn)
+        root.addView(row2)
+
+        val row3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row3.addView(button("Duplikat") {
+            statusLine = if (NativeBridge.nativeDuplicate(handle)) "Duplikat OK" else "Duplikat gagal"
+            refresh()
+        })
+        row3.addView(button("Hapus") {
+            statusLine = if (NativeBridge.nativeDelete(handle)) "Objek dihapus" else "Objek terakhir"
+            refresh()
+        })
+        row3.addView(button("Undo") {
             statusLine = if (NativeBridge.nativeUndo(handle)) "Undo" else "Tidak ada undo"
             refresh()
         })
-        row2.addView(button("Redo") {
+        row3.addView(button("Redo") {
             statusLine = if (NativeBridge.nativeRedo(handle)) "Redo" else "Tidak ada redo"
             refresh()
         })
-        root.addView(row2)
+        root.addView(row3)
 
         objectList = ListView(this)
         objectList.setOnItemClickListener { _, _, position, _ ->
@@ -157,6 +196,10 @@ class MainActivity : Activity() {
                 lastX = event.x
                 lastY = event.y
                 lastPinchDist = 0f
+                strokeStarted = false
+                if (sculptMode) {
+                    applySculpt(event.x, event.y)
+                }
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 if (event.pointerCount >= 2) {
@@ -177,13 +220,18 @@ class MainActivity : Activity() {
                     lastX = event.x
                     lastY = event.y
                     if (lastPinchDist == 0f) {
-                        NativeBridge.nativeOrbit(handle, dx, dy)
-                        renderFrame()
+                        if (sculptMode) {
+                            applySculpt(event.x, event.y)
+                        } else {
+                            NativeBridge.nativeOrbit(handle, dx, dy)
+                            renderFrame()
+                        }
                     }
                 }
             }
             MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 lastPinchDist = 0f
+                strokeStarted = false
                 if (event.pointerCount == 2) {
                     val remaining = if (event.actionIndex == 0) 1 else 0
                     lastX = event.getX(remaining)
@@ -192,6 +240,25 @@ class MainActivity : Activity() {
             }
         }
         return true
+    }
+
+    private fun applySculpt(x: Float, y: Float) {
+        val hit = NativeBridge.nativeSculptAt(
+            handle,
+            x,
+            y,
+            viewport.width.coerceAtLeast(1),
+            viewport.height.coerceAtLeast(1),
+            activeBrush,
+            0.45f,
+            0.12f,
+            symmetryX,
+            !strokeStarted,
+        )
+        if (hit) {
+            strokeStarted = true
+            renderFrame()
+        }
     }
 
     private fun pinchDistance(event: MotionEvent): Float =

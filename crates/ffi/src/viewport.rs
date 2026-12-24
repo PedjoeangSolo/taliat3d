@@ -71,6 +71,26 @@ impl Camera {
         let view = look_at(self.eye(), self.target, [0.0, 1.0, 0.0]);
         mul(proj, view)
     }
+
+    /// Ray dunia `(origin, dir_normalized)` dari piksel layar `(x, y)`.
+    pub fn screen_ray(&self, x: f32, y: f32, width: u32, height: u32) -> (Vec3, Vec3) {
+        let w = width.max(1) as f32;
+        let h = height.max(1) as f32;
+        let ndc_x = (2.0 * x / w) - 1.0;
+        let ndc_y = 1.0 - (2.0 * y / h);
+        let aspect = w / h;
+        let tan_half = (45.0f32.to_radians() * 0.5).tan();
+        let eye = self.eye();
+        let forward = normalize(sub(self.target, eye));
+        let right = normalize(cross(forward, [0.0, 1.0, 0.0]));
+        let up = cross(right, forward);
+        let dir = normalize([
+            forward[0] + right[0] * ndc_x * aspect * tan_half + up[0] * ndc_y * tan_half,
+            forward[1] + right[1] * ndc_x * aspect * tan_half + up[1] * ndc_y * tan_half,
+            forward[2] + right[2] * ndc_x * aspect * tan_half + up[2] * ndc_y * tan_half,
+        ]);
+        (eye, dir)
+    }
 }
 
 fn mul(a: Mat4, b: Mat4) -> Mat4 {
