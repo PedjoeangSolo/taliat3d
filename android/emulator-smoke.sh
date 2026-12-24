@@ -14,6 +14,9 @@ OUT="${2:-emulator-artifacts}"
 PKG="com.pedjoeangsolo.taliat3d"
 mkdir -p "$OUT"
 fail=0
+# Emulator bisa mati/offline di tengah (run #111 dua attempt): tanpa
+# batas, adb menunggu device selamanya dan job menggantung berjam-jam.
+adb() { timeout 30 command adb "$@"; }
 
 # Dimensi PNG screenshot ("LEBAR TINGGI") dari header IHDR; kosong
 # bila file tidak ada/rusak. Dipakai memverifikasi rotasi beneran
