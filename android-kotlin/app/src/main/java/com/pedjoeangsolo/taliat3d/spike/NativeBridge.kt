@@ -67,6 +67,8 @@ object NativeBridge {
 
     external fun nativeOrbit(handle: Long, dx: Float, dy: Float)
     external fun nativeZoom(handle: Long, scaleFactor: Float)
+    external fun nativePan(handle: Long, dx: Float, dy: Float)
+    external fun nativeResetCamera(handle: Long)
 
     /** Pasang SurfaceView ke viewport wgpu; "OK" bila berhasil, selain itu pesan error. */
     external fun nativeAttachSurface(handle: Long, surface: Surface, width: Int, height: Int): String

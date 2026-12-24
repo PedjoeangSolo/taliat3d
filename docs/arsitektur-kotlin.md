@@ -72,7 +72,7 @@ Panel (Kotlin native):
       Detail+/Detail-/Remesh, warna preset + picker.
 - [ ] Slot proyek 1/2/3, ekspor OBJ/STL/glTF, impor OBJ via SAF.
 - [ ] Undo, autosave draft, pemulihan sesudah proses dibunuh.
-- [ ] Insets aman, target sentuh ≥40dp, tema gelap.
+- [x] Insets aman, target sentuh ≥40dp, tema gelap.
 
 Sesudah paritas: ganti `android/` dengan kulit Kotlin sekali jalan,
 egui tinggal HUD/debug atau dibuang. Fitur baru sebelum itu masuk core

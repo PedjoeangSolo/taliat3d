@@ -264,6 +264,14 @@ impl Engine {
         self.camera.zoom(scale_factor);
     }
 
+    pub fn pan(&mut self, dx: f32, dy: f32) {
+        self.camera.pan(dx, dy);
+    }
+
+    pub fn reset_camera(&mut self) {
+        self.camera.reset();
+    }
+
     pub fn resize_surface(&mut self, width: u32, height: u32) {
         if let Some(vp) = self.viewport.as_mut() {
             vp.resize(width, height);
@@ -543,6 +551,30 @@ pub extern "system" fn Java_com_pedjoeangsolo_taliat3d_spike_NativeBridge_native
 ) {
     if let Some(e) = engine(handle) {
         e.zoom(scale_factor);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_pedjoeangsolo_taliat3d_spike_NativeBridge_nativePan(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    dx: f32,
+    dy: f32,
+) {
+    if let Some(e) = engine(handle) {
+        e.pan(dx, dy);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_pedjoeangsolo_taliat3d_spike_NativeBridge_nativeResetCamera(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) {
+    if let Some(e) = engine(handle) {
+        e.reset_camera();
     }
 }
 
