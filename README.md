@@ -91,8 +91,8 @@ curl -s http://100.x.y.z:8765/mcp \
 Tools: `scene_info`, `add_primitive`
 (cube/sphere/cylinder/cone/plane/torus), `set_transform`,
 `set_color`, `duplicate_object`, `delete_object`, `select_object`,
-`sculpt`, `undo`, `export_obj`, `save_draft`. Setiap mutasi satu
-langkah undo di aplikasi.
+`sculpt`, `undo`, `redo`, `subdivide`, `remesh`, `mirror_object`,
+`export_obj`, `save_draft`. Setiap mutasi satu langkah undo di aplikasi.
 
 **Peringatan keamanan:** server hanya jalan saat toggle menyala dan
 aplikasi di depan, tapi koneksinya HTTP biasa (tidak terenkripsi):
@@ -196,14 +196,15 @@ yang berulang kali salah token dikunci sementara.
   **Detail-**: decimation sederhana berbasis penggabungan vertex
   grid (detail halus bisa hilang). Keduanya bisa di-undo, dan jumlah
   vertex objek aktif + total scene tampil di panel bawah.
-- **Undo** di panel atas (riwayat sampai 30 langkah).
+- **Undo / Redo** di panel atas (riwayat sampai 30 langkah per arah).
 - **Ekspor OBJ**: menyimpan `taliat3d.obj`; **Ekspor STL**: menyimpan
   `taliat3d.stl` di folder yang sama (mis. untuk 3D printing);
   **Ekspor glTF**: menyimpan `taliat3d.gltf` (JSON + buffer tertanam,
   mesh + warna material, untuk dibuka di Blender/viewer glTF);
-  **Impor OBJ**: membaca
-  `taliat3d.obj` dari folder yang sama menjadi objek baru (vertex+face,
-  material/UV diabaikan, semua objek di file digabung jadi satu);
+  **Impor OBJ + tekstur**: lewat pemilih file Android (SAF), bisa
+  memilih file `.obj` beserta gambar `.png`/`.jpg` pendampingnya
+  sekaligus (mendukung UV & tekstur per bagian), atau gambar saja
+  untuk dipasang ke objek aktif;
   **Simpan/Buka**:
   `taliat3d-project-1.txt` / `-2.txt` / `-3.txt` sesuai pemilih
   **Slot: 1 2 3** di panel atas (file lama `taliat3d-project.txt`
@@ -213,7 +214,7 @@ yang berulang kali salah token dikunci sementara.
   jatuh ke `Android/data/com.pedjoeangsolo.taliat3d/files/Taliat3D`.
   Path persisnya selalu ditampilkan di panel atas setelah berhasil/gagal.
 
-## Batasan v1.1
+## Batasan saat ini
 
 - Primitive sphere/cube/cylinder/cone/plane/torus; remesh masih
   sederhana (subdivisi + penghalusan, bukan voxel/adaptif), sculpt
@@ -229,16 +230,16 @@ yang berulang kali salah token dikunci sementara.
   menulis mesh ter-pose saat itu, belum menyertakan skeleton
   maupun animasi (ekspor glTF ber-skin/animasi masuk roadmap).
 - Vertex paint per-vertex (ketajaman warna mengikuti kepadatan mesh);
-  belum tekstur/UV atau edit mode. Render adalah real-time ringan
-  (bukan path tracing ala Cycles): bayangan blob sederhana, belum
-  bayangan dari cahaya, refleksi lingkungan, atau depth of field.
-  PNG hasil ekspor tanpa kompresi DEFLATE (file lebih besar dari PNG
-  biasa) dan dibatasi 1280 px sisi terpanjang.
+  tekstur diffuse PNG/JPG + UV sudah didukung lewat impor OBJ, namun
+  belum ada UV unwrap/texture paint langsung atau edit mode. Render
+  adalah real-time ringan (bukan path tracing ala Cycles): bayangan
+  blob sederhana, belum bayangan dari cahaya, refleksi lingkungan,
+  atau depth of field. PNG hasil ekspor tanpa kompresi DEFLATE (file
+  lebih besar dari PNG biasa) dan dibatasi 1280 px sisi terpanjang.
   Detail- adalah penggabungan vertex grid kasar, bukan multires
   sejati: naik-turun Detail tidak mengembalikan bentuk persis.
   Tampilan material adalah preset shading, bukan shader node.
 - Symmetry sculpt baru sumbu X; mirror per objek aktif saja.
-- Impor OBJ dasar: hanya vertex+face, satu objek gabungan per file.
 - Nama file ekspor tetap; proyek 3 slot tetap (menimpa slot yang sama).
 - Panel egui masih sementara (spike kulit Kotlin terpisah); di
   landscape pendek panel atas/bawah digulir dan viewport tetap

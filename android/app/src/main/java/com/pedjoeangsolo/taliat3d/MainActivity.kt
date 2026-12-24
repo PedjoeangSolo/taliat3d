@@ -1,13 +1,13 @@
 package com.pedjoeangsolo.taliat3d
 
 import android.net.Uri
-import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
 import androidx.activity.result.contract.ActivityResultContracts
 import com.google.androidgamesdk.GameActivity
 import java.io.File
+import java.util.concurrent.Executors
 
 /**
  * Lapisan Kotlin tipis di atas aplikasi Rust/egui yang sama (v1.3).
@@ -31,6 +31,7 @@ import java.io.File
 class MainActivity : GameActivity() {
 
     private val handler = Handler(Looper.getMainLooper())
+    private val ioExecutor = Executors.newSingleThreadExecutor()
     private var pickerOpen = false
 
     // SAF tidak mengenal ekstensi .obj secara andal, jadi terima semua
@@ -41,7 +42,7 @@ class MainActivity : GameActivity() {
             if (uris.isEmpty()) {
                 writeMarker("impor-batal.txt", "batal")
             } else {
-                copyPickedFiles(uris)
+                ioExecutor.execute { copyPickedFiles(uris) }
             }
         }
 
@@ -57,13 +58,20 @@ class MainActivity : GameActivity() {
         }
     }
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+    override fun onResume() {
+        super.onResume()
+        handler.removeCallbacks(pollRequest)
         handler.post(pollRequest)
+    }
+
+    override fun onPause() {
+        handler.removeCallbacks(pollRequest)
+        super.onPause()
     }
 
     override fun onDestroy() {
         handler.removeCallbacks(pollRequest)
+        ioExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -117,8 +125,25 @@ class MainActivity : GameActivity() {
         val tmp = File(target.parentFile, target.name + ".tmp")
         val input = contentResolver.openInputStream(uri)
             ?: throw IllegalStateException("stream kosong")
-        input.use { stream ->
-            tmp.outputStream().use { output -> stream.copyTo(output) }
+        try {
+            var total = 0L
+            val buf = ByteArray(16 * 1024)
+            input.use { stream ->
+                tmp.outputStream().use { output ->
+                    while (true) {
+                        val read = stream.read(buf)
+                        if (read <= 0) break
+                        total += read
+                        if (total > MAX_IMPORT_FILE_BYTES) {
+                            throw IllegalStateException("file melebihi batas ukuran impor")
+                        }
+                        output.write(buf, 0, read)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            tmp.delete()
+            throw e
         }
         if (target.exists()) target.delete()
         if (!tmp.renameTo(target)) {
@@ -149,6 +174,8 @@ class MainActivity : GameActivity() {
     }
 
     companion object {
+        private const val MAX_IMPORT_FILE_BYTES = 64L * 1024 * 1024
+
         init {
             System.loadLibrary("taliat3d_app")
         }

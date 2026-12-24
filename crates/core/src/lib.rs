@@ -441,7 +441,16 @@ pub const COLOR_PRESETS: [(&str, Vec3); 6] = [
 #[derive(Debug, Clone, PartialEq)]
 pub struct Texture {
     pub name: String,
-    pub encoded: Vec<u8>,
+    pub encoded: std::sync::Arc<Vec<u8>>,
+}
+
+impl Texture {
+    pub fn new(name: String, encoded: Vec<u8>) -> Self {
+        Self {
+            name,
+            encoded: std::sync::Arc::new(encoded),
+        }
+    }
 }
 
 /// Satu objek di scene: mesh lokal + transform dunia + warna material.
@@ -1663,10 +1672,51 @@ pub enum Brush {
     SnakeHook,
 }
 
+/// Uji cepat ray terhadap AABB (metode slab); menolak cepat sebelum
+/// menguji semua segitiga di mesh.
+fn ray_hits_aabb(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> bool {
+    let mut tmin = 0.0f32;
+    let mut tmax = f32::INFINITY;
+    for i in 0..3 {
+        if dir[i].abs() < 1e-12 {
+            if origin[i] < min[i] - 1e-6 || origin[i] > max[i] + 1e-6 {
+                return false;
+            }
+        } else {
+            let inv = 1.0 / dir[i];
+            let mut t0 = (min[i] - origin[i]) * inv;
+            let mut t1 = (max[i] - origin[i]) * inv;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            tmin = tmin.max(t0);
+            tmax = tmax.min(t1);
+            if tmax < tmin {
+                return false;
+            }
+        }
+    }
+    tmax >= 0.0
+}
+
 /// Raycast segitiga dua sisi (Möller–Trumbore). Mengembalikan
 /// (jarak sepanjang `dir`, titik hit) terdekat; `dir` ternormalisasi
 /// berarti jarak = jarak dunia sebenarnya.
 pub fn raycast(mesh: &Mesh, origin: Vec3, dir: Vec3) -> Option<(f32, Vec3)> {
+    if mesh.vertices.is_empty() || mesh.indices.len() < 3 {
+        return None;
+    }
+    let mut bmin = mesh.vertices[0].position;
+    let mut bmax = bmin;
+    for v in &mesh.vertices[1..] {
+        for i in 0..3 {
+            bmin[i] = bmin[i].min(v.position[i]);
+            bmax[i] = bmax[i].max(v.position[i]);
+        }
+    }
+    if !ray_hits_aabb(origin, dir, bmin, bmax) {
+        return None;
+    }
     let mut best: Option<(f32, Vec3)> = None;
     for tri in mesh.indices.chunks_exact(3) {
         let p0 = mesh.vertices[tri[0] as usize].position;
@@ -1702,12 +1752,23 @@ fn falloff(distance: f32, radius: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+#[inline]
+fn dist_sq(a: Vec3, b: Vec3) -> f32 {
+    let d = sub(a, b);
+    dot(d, d)
+}
+
 /// Rata-rata normal vertex dalam radius brush, terbobot falloff.
 /// Dipakai Draw/Flatten sebagai arah permukaan di titik sentuh.
 fn brush_normal(mesh: &Mesh, center: Vec3, radius: f32) -> Vec3 {
+    let radius_sq = radius * radius;
     let mut sum = [0.0; 3];
     for v in &mesh.vertices {
-        let f = falloff(length(sub(v.position, center)), radius);
+        let d2 = dist_sq(v.position, center);
+        if d2 >= radius_sq {
+            continue;
+        }
+        let f = falloff(d2.sqrt(), radius);
         if f > 0.0 {
             sum = add(sum, scale_vec(v.normal, f));
         }
@@ -1745,31 +1806,41 @@ pub fn sculpt(
     brush: Brush,
     grab_delta: Vec3,
 ) {
-    if radius <= 0.0 {
+    if radius <= 0.0 || mesh.vertices.is_empty() {
         return;
     }
-    // Faktor bebas per-vertex dari mask (snapshot: mask tidak berubah
-    // selama sculpt, tapi borrow mesh dipakai mutabel di bawah).
-    let free: Vec<f32> = (0..mesh.vertices.len())
-        .map(|i| 1.0 - mesh.mask_at(i))
-        .collect();
+    let radius_sq = radius * radius;
+    let has_mask = mesh.mask.len() == mesh.vertices.len();
+    let mut moved = false;
     match brush {
         Brush::Draw => {
             let dir = brush_normal(mesh, center, radius);
             if length(dir) > 0.0 {
                 for (i, v) in mesh.vertices.iter_mut().enumerate() {
-                    let f = falloff(length(sub(v.position, center)), radius) * free[i];
+                    let d2 = dist_sq(v.position, center);
+                    if d2 >= radius_sq {
+                        continue;
+                    }
+                    let free = if has_mask { 1.0 - mesh.mask[i] } else { 1.0 };
+                    let f = falloff(d2.sqrt(), radius) * free;
                     if f > 0.0 {
                         v.position = add(v.position, scale_vec(dir, strength * f));
+                        moved = true;
                     }
                 }
             }
         }
         Brush::Inflate => {
             for (i, v) in mesh.vertices.iter_mut().enumerate() {
-                let f = falloff(length(sub(v.position, center)), radius) * free[i];
+                let d2 = dist_sq(v.position, center);
+                if d2 >= radius_sq {
+                    continue;
+                }
+                let free = if has_mask { 1.0 - mesh.mask[i] } else { 1.0 };
+                let f = falloff(d2.sqrt(), radius) * free;
                 if f > 0.0 {
                     v.position = add(v.position, scale_vec(v.normal, strength * f));
+                    moved = true;
                 }
             }
         }
@@ -1778,11 +1849,17 @@ pub fn sculpt(
             if length(n) > 0.0 {
                 let strength = strength.clamp(0.0, 1.0);
                 for (i, v) in mesh.vertices.iter_mut().enumerate() {
-                    let f = falloff(length(sub(v.position, center)), radius) * free[i];
+                    let d2 = dist_sq(v.position, center);
+                    if d2 >= radius_sq {
+                        continue;
+                    }
+                    let free = if has_mask { 1.0 - mesh.mask[i] } else { 1.0 };
+                    let f = falloff(d2.sqrt(), radius) * free;
                     if f > 0.0 {
                         // Jarak bertanda ke bidang singgung di center.
                         let d = dot(sub(v.position, center), n);
                         v.position = sub(v.position, scale_vec(n, d * strength * f));
+                        moved = true;
                     }
                 }
             }
@@ -1792,7 +1869,12 @@ pub fn sculpt(
             if length(n) > 0.0 {
                 let strength = strength.clamp(0.0, 1.0);
                 for (i, v) in mesh.vertices.iter_mut().enumerate() {
-                    let f = falloff(length(sub(v.position, center)), radius) * free[i];
+                    let d2 = dist_sq(v.position, center);
+                    if d2 >= radius_sq {
+                        continue;
+                    }
+                    let free = if has_mask { 1.0 - mesh.mask[i] } else { 1.0 };
+                    let f = falloff(d2.sqrt(), radius) * free;
                     if f > 0.0 {
                         // Tarik ke bidang singgung (d -> 0) sekaligus tekan
                         // ke dalam: pusat (f=1, d=0) tenggelam paling dalam,
@@ -1800,6 +1882,7 @@ pub fn sculpt(
                         let d = dot(sub(v.position, center), n);
                         let depth = d + radius * 0.2;
                         v.position = sub(v.position, scale_vec(n, depth * strength * f));
+                        moved = true;
                     }
                 }
             }
@@ -1809,7 +1892,12 @@ pub fn sculpt(
             if length(n) > 0.0 {
                 let strength = strength.clamp(0.0, 1.0);
                 for (i, v) in mesh.vertices.iter_mut().enumerate() {
-                    let f = falloff(length(sub(v.position, center)), radius) * free[i];
+                    let d2 = dist_sq(v.position, center);
+                    if d2 >= radius_sq {
+                        continue;
+                    }
+                    let free = if has_mask { 1.0 - mesh.mask[i] } else { 1.0 };
+                    let f = falloff(d2.sqrt(), radius) * free;
                     if f > 0.0 {
                         // Ke pusat brush, tapi hanya komponen bidang
                         // singgung: permukaan tidak ikut tenggelam/naik.
@@ -1817,6 +1905,7 @@ pub fn sculpt(
                         let tangent = sub(to_center, scale_vec(n, dot(to_center, n)));
                         v.position =
                             add(v.position, scale_vec(tangent, strength * f));
+                        moved = true;
                     }
                 }
             }
@@ -1828,12 +1917,18 @@ pub fn sculpt(
                 // Tinggi lapisan target di atas bidang singgung.
                 let target = radius * 0.3 * strength;
                 for (i, v) in mesh.vertices.iter_mut().enumerate() {
-                    let f = falloff(length(sub(v.position, center)), radius) * free[i];
+                    let d2 = dist_sq(v.position, center);
+                    if d2 >= radius_sq {
+                        continue;
+                    }
+                    let free = if has_mask { 1.0 - mesh.mask[i] } else { 1.0 };
+                    let f = falloff(d2.sqrt(), radius) * free;
                     if f > 0.0 {
                         let d = dot(sub(v.position, center), n);
                         if d < target {
                             v.position =
                                 add(v.position, scale_vec(n, (target - d) * f * 0.5));
+                            moved = true;
                         }
                     }
                 }
@@ -1841,9 +1936,15 @@ pub fn sculpt(
         }
         Brush::Grab => {
             for (i, v) in mesh.vertices.iter_mut().enumerate() {
-                let f = falloff(length(sub(v.position, center)), radius) * free[i];
+                let d2 = dist_sq(v.position, center);
+                if d2 >= radius_sq {
+                    continue;
+                }
+                let free = if has_mask { 1.0 - mesh.mask[i] } else { 1.0 };
+                let f = falloff(d2.sqrt(), radius) * free;
                 if f > 0.0 {
                     v.position = add(v.position, scale_vec(grab_delta, f));
+                    moved = true;
                 }
             }
         }
@@ -1853,39 +1954,75 @@ pub fn sculpt(
             // tertarik lebih lebar.
             let exponent = 2.0 - strength.clamp(0.0, 1.0);
             for (i, v) in mesh.vertices.iter_mut().enumerate() {
-                let f = falloff(length(sub(v.position, center)), radius).powf(exponent)
-                    * free[i];
+                let d2 = dist_sq(v.position, center);
+                if d2 >= radius_sq {
+                    continue;
+                }
+                let free = if has_mask { 1.0 - mesh.mask[i] } else { 1.0 };
+                let f = falloff(d2.sqrt(), radius).powf(exponent) * free;
                 if f > 0.0 {
                     v.position = add(v.position, scale_vec(grab_delta, f));
+                    moved = true;
                 }
             }
         }
         Brush::Smooth => {
-            // Rata-rata tetangga dari indices; posisi lama di-snapshot
-            // supaya hasil tidak tergantung urutan vertex.
-            let old: Vec<Vec3> = mesh.vertices.iter().map(|v| v.position).collect();
-            let mut sums = vec![[0.0f32; 3]; old.len()];
-            let mut counts = vec![0u32; old.len()];
-            for tri in mesh.indices.chunks_exact(3) {
-                for (a, b) in [(0, 1), (1, 2), (2, 0)] {
-                    let (a, b) = (tri[a] as usize, tri[b] as usize);
-                    sums[a] = add(sums[a], old[b]);
-                    counts[a] += 1;
-                    sums[b] = add(sums[b], old[a]);
-                    counts[b] += 1;
+            // Hanya kumpulkan tetangga untuk vertex yang berada di dalam
+            // radius brush (menghindari kerja penuh pada mesh padat).
+            let mut weights = vec![0.0f32; mesh.vertices.len()];
+            let mut any_in_radius = false;
+            for (i, v) in mesh.vertices.iter().enumerate() {
+                let d2 = dist_sq(v.position, center);
+                if d2 < radius_sq {
+                    let free = if has_mask { 1.0 - mesh.mask[i] } else { 1.0 };
+                    let f = falloff(d2.sqrt(), radius) * free;
+                    if f > 0.0 {
+                        weights[i] = f;
+                        any_in_radius = true;
+                    }
                 }
             }
-            let strength = strength.clamp(0.0, 1.0);
-            for (i, v) in mesh.vertices.iter_mut().enumerate() {
-                let f = falloff(length(sub(old[i], center)), radius) * free[i];
-                if f > 0.0 && counts[i] > 0 {
-                    let avg = scale_vec(sums[i], 1.0 / counts[i] as f32);
-                    v.position = add(old[i], scale_vec(sub(avg, old[i]), strength * f));
+            if any_in_radius {
+                let mut sums = vec![[0.0f32; 3]; mesh.vertices.len()];
+                let mut counts = vec![0u32; mesh.vertices.len()];
+                for tri in mesh.indices.chunks_exact(3) {
+                    let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                    if weights[i0] == 0.0 && weights[i1] == 0.0 && weights[i2] == 0.0 {
+                        continue;
+                    }
+                    let (p0, p1, p2) = (
+                        mesh.vertices[i0].position,
+                        mesh.vertices[i1].position,
+                        mesh.vertices[i2].position,
+                    );
+                    if weights[i0] > 0.0 {
+                        sums[i0] = add(sums[i0], add(p1, p2));
+                        counts[i0] += 2;
+                    }
+                    if weights[i1] > 0.0 {
+                        sums[i1] = add(sums[i1], add(p0, p2));
+                        counts[i1] += 2;
+                    }
+                    if weights[i2] > 0.0 {
+                        sums[i2] = add(sums[i2], add(p0, p1));
+                        counts[i2] += 2;
+                    }
+                }
+                let strength = strength.clamp(0.0, 1.0);
+                for (i, v) in mesh.vertices.iter_mut().enumerate() {
+                    let f = weights[i];
+                    if f > 0.0 && counts[i] > 0 {
+                        let avg = scale_vec(sums[i], 1.0 / counts[i] as f32);
+                        v.position = add(v.position, scale_vec(sub(avg, v.position), strength * f));
+                        moved = true;
+                    }
                 }
             }
         }
     }
-    mesh.recompute_normals();
+    if moved {
+        mesh.recompute_normals();
+    }
 }
 
 /// Seperti `sculpt`, tapi sapuan yang sama juga diterapkan di titik
@@ -2850,10 +2987,7 @@ pub fn load_project(text: &str) -> Result<Scene, String> {
                 .filter(|b| b.len() == byte_len)
                 .ok_or("base64 tekstur rusak")?;
             (
-                Some(Texture {
-                    name: name.to_string(),
-                    encoded: bytes,
-                }),
+                Some(Texture::new(name.to_string(), bytes)),
                 next_line(&mut lines, "vertices")?,
             )
         } else {
@@ -3392,10 +3526,11 @@ pub fn import_obj(text: &str) -> Result<Object, String> {
     Ok(merged)
 }
 
-/// Riwayat undo: snapshot scene sebelum perubahan, cap 30.
+/// Riwayat undo/redo: snapshot scene sebelum perubahan, cap 30 per arah.
 #[derive(Debug, Default)]
 pub struct History {
     snapshots: Vec<Scene>,
+    redo_stack: Vec<Scene>,
 }
 
 impl History {
@@ -3408,13 +3543,31 @@ impl History {
             self.snapshots.remove(0); // buang tertua
         }
         self.snapshots.push(scene.clone());
+        self.redo_stack.clear();
     }
 
     /// Kembalikan scene ke snapshot terakhir. False bila kosong.
     pub fn undo(&mut self, scene: &mut Scene) -> bool {
         match self.snapshots.pop() {
             Some(snapshot) => {
-                *scene = snapshot;
+                if self.redo_stack.len() >= 30 {
+                    self.redo_stack.remove(0);
+                }
+                self.redo_stack.push(std::mem::replace(scene, snapshot));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Ulangi perubahan yang baru di-undo. False bila kosong.
+    pub fn redo(&mut self, scene: &mut Scene) -> bool {
+        match self.redo_stack.pop() {
+            Some(snapshot) => {
+                if self.snapshots.len() >= 30 {
+                    self.snapshots.remove(0);
+                }
+                self.snapshots.push(std::mem::replace(scene, snapshot));
                 true
             }
             None => false,
@@ -4866,10 +5019,10 @@ f 5/5 6/5 7/5
     #[test]
     fn save_load_uv_texture_and_old_format() {
         let mut scene = Scene::new();
-        scene.objects[0].texture = Some(Texture {
-            name: "hero_body01_d.png".into(),
-            encoded: vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4, 5],
-        });
+        scene.objects[0].texture = Some(Texture::new(
+            "hero_body01_d.png".into(),
+            vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4, 5],
+        ));
         let text = save_project(&scene);
         assert!(text.contains("uvs "));
         assert!(text.contains("texture 17 hero_body01_d.png 9"));
@@ -4921,5 +5074,60 @@ i 0 1 2
         let m = &scene.objects[scene.active].mesh;
         assert_eq!(m.uvs.len(), m.vertices.len());
         assert!(scene.join_all() || scene.objects.len() == 1);
+    }
+
+    #[test]
+    fn redo_restores_undone_state_and_clears_on_push() {
+        let mut scene = Scene::new();
+        let mut history = History::new();
+        assert!(!history.undo(&mut scene));
+        assert!(!history.redo(&mut scene));
+
+        history.push(&scene);
+        scene.add_cube();
+        assert_eq!(scene.objects.len(), 2);
+
+        assert!(history.undo(&mut scene));
+        assert_eq!(scene.objects.len(), 1);
+        assert!(!history.undo(&mut scene));
+
+        assert!(history.redo(&mut scene));
+        assert_eq!(scene.objects.len(), 2);
+        assert!(!history.redo(&mut scene));
+
+        // Undo lagi lalu push perubahan baru -> redo harus kosong.
+        assert!(history.undo(&mut scene));
+        history.push(&scene);
+        scene.add_cone();
+        assert!(!history.redo(&mut scene));
+    }
+
+    #[test]
+    fn texture_arc_shared_across_history_snapshots() {
+        let mut scene = Scene::new();
+        scene.objects[0].texture = Some(Texture::new("tex.png".into(), vec![1, 2, 3, 4]));
+        let mut history = History::new();
+        history.push(&scene);
+        let original_ptr = std::sync::Arc::as_ptr(&scene.objects[0].texture.as_ref().unwrap().encoded);
+        history.undo(&mut scene);
+        let restored_ptr = std::sync::Arc::as_ptr(&scene.objects[0].texture.as_ref().unwrap().encoded);
+        assert_eq!(original_ptr, restored_ptr);
+    }
+
+    #[test]
+    fn raycast_aabb_handles_axis_aligned_and_empty() {
+        let empty = Mesh {
+            vertices: vec![],
+            indices: vec![],
+            mask: vec![],
+            colors: vec![],
+            uvs: vec![],
+        };
+        assert!(raycast(&empty, [0.0, 0.0, 5.0], [0.0, 0.0, -1.0]).is_none());
+        let c = cube(2.0);
+        // Ray sejajar sumbu tepat di tengah kubus -> kena.
+        assert!(raycast(&c, [0.0, 0.0, 5.0], [0.0, 0.0, -1.0]).is_some());
+        // Ray di luar AABB -> ditolak cepat.
+        assert!(raycast(&c, [5.0, 5.0, 5.0], [0.0, 0.0, -1.0]).is_none());
     }
 }
