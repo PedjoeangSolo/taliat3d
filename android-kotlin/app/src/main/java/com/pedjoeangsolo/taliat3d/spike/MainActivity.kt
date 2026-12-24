@@ -56,6 +56,7 @@ class MainActivity : Activity() {
     private var lastPinchDist = 0f
     private var lastMidX = 0f
     private var lastMidY = 0f
+    private var wasPinching = false
 
     private val bgRoot = Color.rgb(22, 22, 26)
     private val bgPanel = Color.rgb(32, 32, 38)
@@ -92,7 +93,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(6), dp(6), dp(6), dp(6))
         }
-        modeBtn = chipButton("Orbit", active = true) {
+        modeBtn = chipButton("Orbit", active = false) {
             sculptMode = !sculptMode
             updateModeUi()
         }
@@ -344,6 +345,7 @@ class MainActivity : Activity() {
                 lastX = event.x
                 lastY = event.y
                 lastPinchDist = 0f
+                wasPinching = false
                 strokeStarted = false
                 if (sculptMode) {
                     applySculpt(event.x, event.y)
@@ -351,6 +353,8 @@ class MainActivity : Activity() {
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 if (event.pointerCount >= 2) {
+                    wasPinching = true
+                    strokeStarted = false
                     lastPinchDist = pinchDistance(event)
                     lastMidX = (event.getX(0) + event.getX(1)) * 0.5f
                     lastMidY = (event.getY(0) + event.getY(1)) * 0.5f
@@ -374,7 +378,7 @@ class MainActivity : Activity() {
                     val dy = event.y - lastY
                     lastX = event.x
                     lastY = event.y
-                    if (lastPinchDist == 0f) {
+                    if (!wasPinching) {
                         if (sculptMode) {
                             applySculpt(event.x, event.y)
                         } else {
@@ -384,7 +388,7 @@ class MainActivity : Activity() {
                     }
                 }
             }
-            MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_POINTER_UP -> {
                 lastPinchDist = 0f
                 strokeStarted = false
                 if (event.pointerCount == 2) {
@@ -392,6 +396,11 @@ class MainActivity : Activity() {
                     lastX = event.getX(remaining)
                     lastY = event.getY(remaining)
                 }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                lastPinchDist = 0f
+                wasPinching = false
+                strokeStarted = false
             }
         }
         return true
