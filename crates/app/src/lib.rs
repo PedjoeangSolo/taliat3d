@@ -17,7 +17,7 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 // ---------- logging ----------
 /// Log satu baris: logcat di Android, stderr di desktop. Tanpa dependensi.
-fn log(msg: &str) {
+pub(crate) fn log(msg: &str) {
     #[cfg(target_os = "android")]
     {
         use std::ffi::CString;
@@ -2089,15 +2089,17 @@ struct App {
     mcp_enabled: bool,
     mcp_server: Option<mcp::McpServer>,
     mcp_token: Arc<std::sync::RwLock<String>>,
-    mcp_cmd_tx: std::sync::mpsc::Sender<mcp::McpCommand>,
+    mcp_cmd_tx: std::sync::mpsc::SyncSender<mcp::McpCommand>,
     mcp_cmd_rx: std::sync::mpsc::Receiver<mcp::McpCommand>,
     mcp_status: String,
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     mcp_last_marker_check: Option<std::time::Instant>,
 }
 
 impl Default for App {
     fn default() -> Self {
-        let (mcp_cmd_tx, mcp_cmd_rx) = std::sync::mpsc::channel();
+        let (mcp_cmd_tx, mcp_cmd_rx) =
+            std::sync::mpsc::sync_channel(mcp::MCP_COMMAND_QUEUE);
         Self {
             gfx: None,
             gfx_pending: None,
@@ -2163,7 +2165,7 @@ impl Default for App {
 fn start_mcp_server(
     server: &mut Option<mcp::McpServer>,
     token: &Arc<std::sync::RwLock<String>>,
-    cmd_tx: &std::sync::mpsc::Sender<mcp::McpCommand>,
+    cmd_tx: &std::sync::mpsc::SyncSender<mcp::McpCommand>,
     status: &mut String,
     enabled: &mut bool,
 ) {
@@ -2220,9 +2222,18 @@ impl App {
     }
 
     /// Eksekusi perintah MCP yang mengantre, di thread UI/render ini.
-    /// Thread server tidak pernah menyentuh scene.
-    fn drain_mcp(&mut self) {
-        while let Ok(command) = self.mcp_cmd_rx.try_recv() {
+    /// Thread server tidak pernah menyentuh scene. Maksimal beberapa
+    /// perintah per panggilan supaya antrean penuh tidak membekukan
+    /// UI satu frame; sisanya frame berikutnya. true = mungkin masih
+    /// ada antrean (pemanggil menjadwalkan bangun lagi).
+    fn drain_mcp(&mut self) -> bool {
+        const MAX_PER_DRAIN: usize = 4;
+        let mut done = 0;
+        while done < MAX_PER_DRAIN {
+            let Ok(command) = self.mcp_cmd_rx.try_recv() else {
+                break;
+            };
+            done += 1;
             let name = command.name.clone();
             let result =
                 mcp::execute_tool(&mut self.scene, &mut self.history, &name, &command.args);
@@ -2248,6 +2259,14 @@ impl App {
             };
             let _ = command.reply.send(reply);
         }
+        if done >= MAX_PER_DRAIN {
+            if let Some(gfx) = &self.gfx {
+                gfx.window.request_redraw();
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Jalur uji jujur untuk smoke test: file penanda mcp-uji.txt di
@@ -2255,6 +2274,13 @@ impl App {
     /// atau run-as pada APK debug) berisi token uji; aplikasi
     /// membacanya, menghapus penanda, dan menyalakan server dengan
     /// token itu. Token tidak dilog. Di luar uji, toggle UI jalurnya.
+    ///
+    /// HANYA build debug (cfg(debug_assertions)): build release yang
+    /// diinstall pengguna tidak pernah membaca penanda ini. Job
+    /// emulator CI membangun .so release dengan debug-assertions
+    /// dinyalakan khusus supaya smoke test tetap bisa memakainya;
+    /// job APK arm64 untuk pengguna tidak.
+    #[cfg(debug_assertions)]
     fn check_mcp_marker(&mut self) {
         // Server hanya jalan saat aplikasi di depan; penanda menunggu
         // sampai resume berikutnya.
@@ -2275,8 +2301,9 @@ impl App {
         };
         let _ = std::fs::remove_file(&path);
         let token = content.trim().to_string();
-        if token.len() < 16 {
-            log("penanda uji MCP ditolak: token terlalu pendek");
+        // Setara token aplikasi: minimal 32 karakter hex (128-bit).
+        if token.len() < 32 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+            log("penanda uji MCP ditolak: token bukan hex minimal 32 karakter");
             return;
         }
         if let Ok(mut guard) = self.mcp_token.write() {
@@ -2286,6 +2313,10 @@ impl App {
         self.mcp_start();
         log("server MCP dinyalakan lewat penanda uji");
     }
+
+    /// Build release: penanda uji tidak ada; server hanya lewat toggle UI.
+    #[cfg(not(debug_assertions))]
+    fn check_mcp_marker(&mut self) {}
 
     fn camera(&self) -> (Vec3, Vec3, Vec3, Vec3) {
         // (eye, forward, right, up)
@@ -3780,7 +3811,7 @@ fn ui(
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(
-                                    "AI terhubung bisa membuat/mengubah bentuk 3D di scene ini, terlihat real-time. Hanya nyalakan di jaringan tepercaya / Tailscale, matikan bila tidak dipakai.",
+                                    "AI terhubung bisa membuat/mengubah bentuk 3D di scene ini, terlihat real-time. Peringatan: koneksi ini HTTP biasa, tidak terenkripsi — di Wi-Fi asing tokenmu bisa disadap orang lain di jaringan yang sama. Hanya nyalakan lewat Tailscale atau Wi-Fi tepercaya, dan matikan bila tidak dipakai.",
                                 )
                                 .small(),
                             )
@@ -4796,10 +4827,18 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.check_mcp_marker();
-        self.drain_mcp();
+        let mcp_pending = self.drain_mcp();
         use std::sync::mpsc::TryRecvError;
         let Some(pending) = &self.gfx_pending else {
-            event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+            // Antrean MCP tersisa: bangun lagi sebentar lagi untuk
+            // mengurasnya, jangan menunggu event pengguna.
+            if mcp_pending {
+                event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                    std::time::Instant::now() + std::time::Duration::from_millis(16),
+                ));
+            } else {
+                event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+            }
             return;
         };
         match pending.rx.try_recv() {
