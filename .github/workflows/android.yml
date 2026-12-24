@@ -102,6 +102,11 @@ jobs:
       - name: Build x86_64 APK for emulator
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
+          # Penanda uji MCP (mcp-uji.txt) hanya aktif cfg(debug_assertions).
+          # .so tetap release/teroptimasi, tapi debug-assertions dinyalakan
+          # KHUSUS build emulator ini supaya smoke test bisa menyalakan
+          # server MCP. Job APK arm64 untuk pengguna tidak memakai flag ini.
+          RUSTFLAGS: "-C debug-assertions=on"
         run: |
           cargo ndk -t x86_64 -o android/app/src/main/jniLibs \
             build --release -p taliat3d-app --lib
