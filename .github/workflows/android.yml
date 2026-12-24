@@ -13,6 +13,7 @@ concurrency:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -72,6 +73,7 @@ jobs:
     # Terpisah dan tidak memblokir artifact arm64: GPU runner bisa saja
     # tidak mendukung wgpu, kegagalan di sini bukan bukti rusak di HP.
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
