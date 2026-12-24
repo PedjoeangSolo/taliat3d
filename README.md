@@ -7,8 +7,11 @@ Aplikasi Android modeling + sculpting 3D di HP, full Rust — singkatan dari
 kelas Helio G99. Hasil kerja bisa diekspor (OBJ/STL/glTF) dan dilanjutkan di
 Blender desktop.
 
-Status: **v1.6.0 — server MCP tertanam di aplikasi (toggle File >
-Server MCP, default mati, token wajib) di atas v1.5.1 kualitas+bukti: inisialisasi grafis async di
+Status: **v1.6.1 — perbaikan keamanan server MCP (validasi Host
+IP/localhost/*.ts.net, cap batch 32 + antrean perintah terbatas,
+batas laju token salah per IP, penanda uji hanya build debug) di atas
+v1.6.0 server MCP tertanam di aplikasi (toggle File >
+Server MCP, default mati, token wajib) dan v1.5.1 kualitas+bukti: inisialisasi grafis async di
 thread pekerja (startup tidak memblokir UI/input, anti dialog ANR di
 GPU lambat), tekstur diffuse sRGB + mipmap trilinear, dan smoke test
 emulator yang menunggu frame pertama, menggagalkan dialog ANR, serta
@@ -27,7 +30,7 @@ vertex paint + rigging + animasi keyframe + render ringan +
 compositing (mode Render: preset Studio/Outdoor/Malam, cahaya
 3 titik, bayangan lantai, grading, ekspor PNG).
 MCP server
-ditunda atas keputusan pemilik sampai aplikasi 100% siap pakai. v0.1 dan v0.2
+sempat ditunda, lalu dimasukkan di v1.6 atas permintaan pemilik. v0.1 dan v0.2
 sudah dites normal di Tecno Pova 7 4G
 (Android 16); APK arm64 dibangun dan diverifikasi di GitHub Actions,
 termasuk smoke test emulator (install, launch, tap/swipe, tanpa crash).
@@ -92,9 +95,13 @@ Tools: `scene_info`, `add_primitive`
 langkah undo di aplikasi.
 
 **Peringatan keamanan:** server hanya jalan saat toggle menyala dan
-aplikasi di depan, tapi siapa pun di jaringan yang sama yang tahu
-token bisa mengubah scene. Hanya nyalakan di jaringan tepercaya /
-Tailscale, jangan bagikan token, dan matikan bila tidak dipakai.
+aplikasi di depan, tapi koneksinya HTTP biasa (tidak terenkripsi):
+di Wi-Fi asing token bisa disadap orang lain di jaringan yang sama,
+dan siapa pun yang tahu token bisa mengubah scene. Hanya nyalakan
+lewat Tailscale atau Wi-Fi tepercaya, jangan bagikan token, dan
+matikan bila tidak dipakai. Request dengan Host selain IP literal /
+localhost / *.ts.net ditolak, batch dibatasi 32 item, dan alamat
+yang berulang kali salah token dikunci sementara.
 
 ## Cara pakai dasar
 
@@ -296,8 +303,8 @@ mendukung wgpu, jadi kegagalan emulator bukan bukti aplikasi rusak di HP.
 - Gizmo transform sentuh penuh (ring bisa diseret, kubus skala)
 - Voxel remesh / subdivisi adaptif
 - Brush Blender lain, symmetry sumbu Y/Z
-- MCP server tertanam di aplikasi (DITUNDA sampai aplikasi 100%
-  siap pakai, atas keputusan pemilik)
+- MCP server tertanam di aplikasi (sudah masuk v1.6 atas permintaan
+  pemilik; lihat bagian Server MCP di atas)
 - Material lebih kaya, tekstur/UV
 - Edit mode vertex/edge/face
 - Ekspor glTF ber-skin + animasi, kurva easing, weight paint manual, IK
