@@ -526,6 +526,44 @@ pub fn tools_list() -> Json {
                 schema_obj(vec![], &[]),
             ),
             tool(
+                "redo",
+                "Ulangi perubahan terakhir yang baru dibatalkan oleh undo.",
+                schema_obj(vec![], &[]),
+            ),
+            tool(
+                "subdivide",
+                "Tambahkan detail mesh objek (bagi tiap segitiga jadi 4, maks 250.000 vertex). Satu langkah undo.",
+                schema_obj(selector_props(), &[]),
+            ),
+            tool(
+                "remesh",
+                "Subdivisi + penghalusan Taubin pada objek agar topologi lebih rata untuk sculpt. Satu langkah undo.",
+                schema_obj(selector_props(), &[]),
+            ),
+            tool(
+                "mirror_object",
+                "Buat objek baru hasil cermin terhadap bidang sumbu X/Y/Z. Satu langkah undo.",
+                {
+                    let mut props = selector_props();
+                    props.push((
+                        "axis",
+                        Json::obj(vec![
+                            ("type", Json::Str("string".into())),
+                            (
+                                "enum",
+                                Json::Arr(vec![
+                                    Json::Str("x".into()),
+                                    Json::Str("y".into()),
+                                    Json::Str("z".into()),
+                                ]),
+                            ),
+                            ("description", Json::Str("Sumbu cermin: x, y, atau z".into())),
+                        ]),
+                    ));
+                    schema_obj(props, &["axis"])
+                },
+            ),
+            tool(
                 "export_obj",
                 "Ekspor seluruh scene sebagai teks Wavefront OBJ (transform diterapkan).",
                 schema_obj(vec![], &[]),
@@ -550,6 +588,10 @@ pub fn tool_names() -> Vec<&'static str> {
         "select_object",
         "sculpt",
         "undo",
+        "redo",
+        "subdivide",
+        "remesh",
+        "mirror_object",
         "export_obj",
         "save_draft",
     ]
@@ -872,8 +914,8 @@ pub fn execute_tool(
                 return Err("strength harus -2..2".into());
             }
             let delta = arg_vec3(args, "delta")?.unwrap_or([0.0; 3]);
-            if brush == Brush::Grab && delta == [0.0; 3] {
-                return Err("brush grab butuh 'delta' bukan nol".into());
+            if matches!(brush, Brush::Grab | Brush::SnakeHook) && delta == [0.0; 3] {
+                return Err(format!("brush {brush_name} butuh 'delta' bukan nol"));
             }
             // Dunia -> lokal objek (affine: delta lewat selisih dua titik).
             let obj = &scene.objects[index];
@@ -932,6 +974,82 @@ pub fn execute_tool(
             } else {
                 Err("tidak ada yang bisa di-undo".into())
             }
+        }
+        "redo" => {
+            if history.redo(scene) {
+                Ok((scene_info(scene), McpEffect::SceneChanged))
+            } else {
+                Err("tidak ada yang bisa di-redo".into())
+            }
+        }
+        "subdivide" => {
+            let index = select_index(scene, args)?;
+            let projected = total_vertices(scene)
+                .saturating_add(scene.objects[index].mesh.vertices.len().saturating_mul(3));
+            if projected > MAX_TOTAL_VERTICES {
+                return Err("batas total vertex scene tercapai".into());
+            }
+            let prev_active = scene.active;
+            let snapshot = scene.clone();
+            scene.active = index;
+            match scene.subdivide_active() {
+                Ok(_) => {
+                    history.push(&snapshot);
+                    Ok((scene_info(scene), McpEffect::SceneChanged))
+                }
+                Err(e) => {
+                    scene.active = prev_active;
+                    Err(e)
+                }
+            }
+        }
+        "remesh" => {
+            let index = select_index(scene, args)?;
+            let projected = total_vertices(scene)
+                .saturating_add(scene.objects[index].mesh.vertices.len().saturating_mul(3));
+            if projected > MAX_TOTAL_VERTICES {
+                return Err("batas total vertex scene tercapai".into());
+            }
+            let prev_active = scene.active;
+            let snapshot = scene.clone();
+            scene.active = index;
+            match scene.remesh_active() {
+                Ok(_) => {
+                    history.push(&snapshot);
+                    Ok((scene_info(scene), McpEffect::SceneChanged))
+                }
+                Err(e) => {
+                    scene.active = prev_active;
+                    Err(e)
+                }
+            }
+        }
+        "mirror_object" => {
+            let index = select_index(scene, args)?;
+            let axis_str = args
+                .get("axis")
+                .and_then(|v| v.as_str())
+                .ok_or("argumen 'axis' wajib: x|y|z")?;
+            let axis = match axis_str.to_ascii_lowercase().as_str() {
+                "x" => taliat3d_core::Axis::X,
+                "y" => taliat3d_core::Axis::Y,
+                "z" => taliat3d_core::Axis::Z,
+                other => return Err(format!("sumbu mirror tak dikenal: {other}")),
+            };
+            if scene.objects.len() >= MAX_OBJECTS {
+                return Err(format!("batas {MAX_OBJECTS} objek tercapai"));
+            }
+            if total_vertices(scene) + scene.objects[index].mesh.vertices.len()
+                > MAX_TOTAL_VERTICES
+            {
+                return Err("batas total vertex scene tercapai".into());
+            }
+            history.push(scene);
+            scene.active = index;
+            if !scene.mirror_active(axis) {
+                return Err("mirror gagal".into());
+            }
+            Ok((scene_info(scene), McpEffect::SceneChanged))
         }
         "export_obj" => {
             let text = taliat3d_core::export_obj(scene);
@@ -1518,14 +1636,7 @@ fn handle_connection(
     // Anti DNS-rebinding: browser dari origin non-lokal ditolak.
     // Klien MCP non-browser tidak mengirim Origin.
     if let Some(origin) = &origin {
-        let host = origin
-            .split("://")
-            .nth(1)
-            .unwrap_or(origin)
-            .split(['/', ':'])
-            .next()
-            .unwrap_or("");
-        if !matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1") {
+        if !origin_allowed(origin) {
             let _ = respond(&mut stream, 403, "Forbidden", None);
             return;
         }
@@ -1633,18 +1744,35 @@ pub fn generate_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Alamat IP lokal utama (trik UDP connect, tanpa mengirim paket).
-/// Alamat Tailscale (100.64.0.0/10) hanya terdeteksi bila rute utama
-/// memang lewat Tailscale; selain itu pengguna melihatnya di aplikasi
-/// Tailscale — server bind 0.0.0.0 jadi kedua alamat tetap bekerja.
+fn origin_allowed(origin: &str) -> bool {
+    let rest = origin
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(origin);
+    let authority = rest.split('/').next().unwrap_or("");
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((inside, _)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        return inside == "::1";
+    }
+    let host = authority.split(':').next().unwrap_or("");
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Alamat IP lokal utama + Tailscale (trik UDP connect, tanpa mengirim paket).
+/// Mencoba rute MagicDNS Tailscale (100.100.100.100:53) dulu agar IP 100.x
+/// terdeteksi otomatis bila Tailscale aktif, lalu rute utama LAN/Wi-Fi.
 pub fn local_addresses() -> Vec<String> {
     let mut out = Vec::new();
-    if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
-        if socket.connect("8.8.8.8:80").is_ok() {
-            if let Ok(addr) = socket.local_addr() {
-                let ip = addr.ip().to_string();
-                if ip != "0.0.0.0" {
-                    out.push(ip);
+    for target in ["100.100.100.100:53", "8.8.8.8:80"] {
+        if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if socket.connect(target).is_ok() {
+                if let Ok(addr) = socket.local_addr() {
+                    let ip = addr.ip().to_string();
+                    if ip != "0.0.0.0" && !out.contains(&ip) {
+                        out.push(ip);
+                    }
                 }
             }
         }
@@ -2106,5 +2234,64 @@ mod tests {
         assert!(is_tailscale_ip("100.101.102.103"));
         assert!(!is_tailscale_ip("192.168.1.5"));
         assert!(!is_tailscale_ip("100.200.1.1"));
+    }
+
+    #[test]
+    fn origin_allowed_supports_ipv6_loopback_and_rejects_external() {
+        assert!(origin_allowed("http://localhost:8765"));
+        assert!(origin_allowed("http://127.0.0.1:3000"));
+        assert!(origin_allowed("http://[::1]:8765"));
+        assert!(origin_allowed("http://[::1]"));
+        assert!(!origin_allowed("https://evil.example"));
+        assert!(!origin_allowed("http://[::2]:8765"));
+        assert!(!origin_allowed("http://[broken"));
+    }
+
+    #[test]
+    fn mcp_redo_subdivide_remesh_mirror_and_snake_hook_validation() {
+        let mut scene = Scene::new();
+        let mut history = History::new();
+        let initial_verts = scene.objects[0].mesh.vertices.len();
+
+        // snake_hook tanpa delta ditolak.
+        let err = execute_tool(
+            &mut scene,
+            &mut history,
+            "sculpt",
+            &Json::obj(vec![
+                ("brush", Json::Str("snake_hook".into())),
+                ("point", Json::Arr(vec![Json::Num(0.0), Json::Num(0.0), Json::Num(1.0)])),
+            ]),
+        );
+        assert!(err.is_err());
+
+        // subdivide -> vertex bertambah, undo -> kembali, redo -> bertambah lagi.
+        let (_, eff) = execute_tool(&mut scene, &mut history, "subdivide", &Json::obj(vec![]))
+            .expect("subdivide berhasil");
+        assert_eq!(eff, McpEffect::SceneChanged);
+        let sub_verts = scene.objects[0].mesh.vertices.len();
+        assert!(sub_verts > initial_verts);
+
+        execute_tool(&mut scene, &mut history, "undo", &Json::obj(vec![])).expect("undo");
+        assert_eq!(scene.objects[0].mesh.vertices.len(), initial_verts);
+
+        execute_tool(&mut scene, &mut history, "redo", &Json::obj(vec![])).expect("redo");
+        assert_eq!(scene.objects[0].mesh.vertices.len(), sub_verts);
+
+        // remesh berhasil.
+        execute_tool(&mut scene, &mut history, "remesh", &Json::obj(vec![]))
+            .expect("remesh berhasil");
+        assert!(scene.objects[0].mesh.vertices.len() > sub_verts);
+
+        // mirror_object menambah objek baru.
+        let count_before = scene.objects.len();
+        execute_tool(
+            &mut scene,
+            &mut history,
+            "mirror_object",
+            &Json::obj(vec![("axis", Json::Str("x".into()))]),
+        )
+        .expect("mirror_object berhasil");
+        assert_eq!(scene.objects.len(), count_before + 1);
     }
 }
