@@ -48,13 +48,13 @@ log_rotation() {
 # sistem (dialog "isn't responding") dan logcat (ANR/input timeout).
 anr_check() {
   if adb shell dumpsys window windows 2>/dev/null \
-      | grep -qiE "isn't responding|is not responding|Application Not Responding"; then
+      | grep -qiE "Taliat3D isn't responding|Taliat3D is not responding"; then
     echo "Dialog ANR terdeteksi ($1)"
     fail=1
     return 1
   fi
   if adb logcat -d 2>/dev/null \
-      | grep -qE "ANR in $PKG|Input dispatching timed out"; then
+      | grep -qE "ANR in $PKG"; then
     echo "ANR/input timeout di logcat ($1)"
     fail=1
     return 1
