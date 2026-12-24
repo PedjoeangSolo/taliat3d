@@ -1,10 +1,8 @@
 package com.pedjoeangsolo.taliat3d.spike
 
 import android.app.Activity
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
 import android.os.Bundle
+import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.widget.ArrayAdapter
@@ -12,23 +10,27 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
+import kotlin.math.hypot
 
 /**
- * Spike kulit Kotlin: panel native sederhana di atas inti Rust.
+ * Spike kulit Kotlin: panel native sederhana di atas inti Rust + viewport wgpu.
  *
- * Viewport masih PLACEHOLDER (SurfaceView berwarna + teks status);
- * wgpu menggambar ke surface ini adalah fase berikutnya
- * (docs/arsitektur-kotlin.md). Yang dibuktikan di sini: tombol Kotlin
- * benar-benar mengubah scene Rust lewat JNI dan daftar objek/status
- * vertex membacanya kembali.
+ * SurfaceView menyerahkan android.view.Surface ke Rust (crates/ffi) lewat JNI;
+ * Rust menggambar scene 3D langsung dengan wgpu, dan sentuhan 1/2 jari
+ * memutar/zoom kamera orbit.
  */
 class MainActivity : Activity() {
 
     private var handle: Long = 0
+    private var surfaceAttached = false
     private lateinit var status: TextView
     private lateinit var objectList: ListView
     private lateinit var viewport: SurfaceView
-    private var statusLine: String = "Spike Kotlin + inti Rust"
+    private var statusLine: String = "Kotlin + wgpu siap"
+
+    private var lastX = 0f
+    private var lastY = 0f
+    private var lastPinchDist = 0f
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -40,43 +42,68 @@ class MainActivity : Activity() {
 
         viewport = SurfaceView(this)
         viewport.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(holder: SurfaceHolder) = drawPlaceholder()
-            override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) =
-                drawPlaceholder()
-            override fun surfaceDestroyed(holder: SurfaceHolder) {}
+            override fun surfaceCreated(holder: SurfaceHolder) {
+                attachSurface(holder, viewport.width.coerceAtLeast(1), viewport.height.coerceAtLeast(1))
+            }
+
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                if (!surfaceAttached) {
+                    attachSurface(holder, width, height)
+                } else {
+                    NativeBridge.nativeResizeSurface(handle, width, height)
+                    renderFrame()
+                }
+            }
+
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                surfaceAttached = false
+                if (handle != 0L) {
+                    NativeBridge.nativeDetachSurface(handle)
+                }
+            }
         })
+        viewport.setOnTouchListener { _, event -> handleTouch(event) }
         root.addView(
             viewport,
             LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f,
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.6f,
             ),
         )
 
-        status = TextView(this).apply { textSize = 16f }
+        status = TextView(this).apply { textSize = 15f }
         root.addView(status)
 
-        val buttons = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        buttons.addView(button("+ Sphere") {
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row1.addView(button("+ Sphere") {
             report(NativeBridge.nativeAddPrimitive(handle, "sphere"))
         })
-        buttons.addView(button("+ Karakter") {
+        row1.addView(button("+ Karakter") {
             val added = NativeBridge.nativeAddCharacter(handle)
             statusLine = "Template karakter: +$added objek"
             refresh()
         })
-        buttons.addView(button("Subdivide") {
+        row1.addView(button("Subdivide") {
             val n = NativeBridge.nativeSubdivide(handle)
             statusLine = if (n >= 0) "Subdivide: $n vertex" else "Subdivide ditolak"
             refresh()
         })
-        buttons.addView(button("Remesh") {
+        row1.addView(button("Remesh") {
             val n = NativeBridge.nativeRemesh(handle)
             statusLine = if (n >= 0) "Remesh: $n vertex" else "Remesh ditolak"
             refresh()
         })
-        root.addView(buttons)
+        root.addView(row1)
+
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row2.addView(button("Undo") {
+            statusLine = if (NativeBridge.nativeUndo(handle)) "Undo" else "Tidak ada undo"
+            refresh()
+        })
+        row2.addView(button("Redo") {
+            statusLine = if (NativeBridge.nativeRedo(handle)) "Redo" else "Tidak ada redo"
+            refresh()
+        })
+        root.addView(row2)
 
         objectList = ListView(this)
         objectList.setOnItemClickListener { _, _, position, _ ->
@@ -97,12 +124,78 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        surfaceAttached = false
         if (handle != 0L) {
+            NativeBridge.nativeDetachSurface(handle)
             NativeBridge.nativeDestroy(handle)
             handle = 0
         }
         super.onDestroy()
     }
+
+    private fun attachSurface(holder: SurfaceHolder, width: Int, height: Int) {
+        if (handle == 0L) return
+        val res = NativeBridge.nativeAttachSurface(
+            handle,
+            holder.surface,
+            width.coerceAtLeast(1),
+            height.coerceAtLeast(1),
+        )
+        surfaceAttached = (res == "OK")
+        if (!surfaceAttached) {
+            statusLine = "wgpu gagal: $res"
+            refresh()
+        } else {
+            renderFrame()
+        }
+    }
+
+    private fun handleTouch(event: MotionEvent): Boolean {
+        if (handle == 0L || !surfaceAttached) return false
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                lastX = event.x
+                lastY = event.y
+                lastPinchDist = 0f
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (event.pointerCount >= 2) {
+                    lastPinchDist = pinchDistance(event)
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (event.pointerCount >= 2) {
+                    val dist = pinchDistance(event)
+                    if (lastPinchDist > 1f && dist > 1f) {
+                        NativeBridge.nativeZoom(handle, dist / lastPinchDist)
+                        renderFrame()
+                    }
+                    lastPinchDist = dist
+                } else {
+                    val dx = event.x - lastX
+                    val dy = event.y - lastY
+                    lastX = event.x
+                    lastY = event.y
+                    if (lastPinchDist == 0f) {
+                        NativeBridge.nativeOrbit(handle, dx, dy)
+                        renderFrame()
+                    }
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                lastPinchDist = 0f
+                if (event.pointerCount == 2) {
+                    val remaining = if (event.actionIndex == 0) 1 else 0
+                    lastX = event.getX(remaining)
+                    lastY = event.getY(remaining)
+                }
+            }
+        }
+        return true
+    }
+
+    private fun pinchDistance(event: MotionEvent): Float =
+        hypot(event.getX(1) - event.getX(0), event.getY(1) - event.getY(0))
 
     private fun button(label: String, onClick: () -> Unit): Button =
         Button(this).apply {
@@ -116,6 +209,12 @@ class MainActivity : Activity() {
     private fun report(result: String) {
         statusLine = if (result == "OK") "OK" else result
         refresh()
+    }
+
+    private fun renderFrame() {
+        if (handle != 0L && surfaceAttached) {
+            NativeBridge.nativeRender(handle)
+        }
     }
 
     /** Baca ringkasan scene dari Rust (satu panggilan ber-batch). */
@@ -135,26 +234,6 @@ class MainActivity : Activity() {
         status.text =
             "$statusLine\n${rows.size} objek, " +
                 "${NativeBridge.nativeTotalVertices(handle)} vertex total"
-        drawPlaceholder()
-    }
-
-    private fun drawPlaceholder() {
-        val holder = viewport.holder
-        var canvas: Canvas? = null
-        try {
-            canvas = holder.lockCanvas() ?: return
-            canvas.drawColor(Color.rgb(35, 35, 35))
-            val paint = Paint().apply {
-                color = Color.rgb(232, 145, 90) // tanah liat
-                textSize = 42f
-                isAntiAlias = true
-            }
-            canvas.drawText("Viewport wgpu menyusul", 40f, 90f, paint)
-            paint.textSize = 34f
-            paint.color = Color.WHITE
-            canvas.drawText(statusLine, 40f, 150f, paint)
-        } finally {
-            if (canvas != null) holder.unlockCanvasAndPost(canvas)
-        }
+        renderFrame()
     }
 }

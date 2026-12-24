@@ -59,7 +59,7 @@ penentunya; kulit Kotlin dipilih untuk rasa native, bukan kecepatan.
 
 Viewport & sentuh:
 
-- [ ] SurfaceView + wgpu: surface lifecycle (buat/resize/hancur),
+- [x] SurfaceView + wgpu: surface lifecycle (buat/resize/hancur),
       render scene dari Rust, kamera orbit/pinch.
 - [ ] Sculpt sentuh (raycast + brush + symmetry + mask + paint)
       lewat event batch, bukan per-vertex.
