@@ -3546,14 +3546,6 @@ impl History {
         self.redo_stack.clear();
     }
 
-    pub fn can_undo(&self) -> bool {
-        !self.snapshots.is_empty()
-    }
-
-    pub fn can_redo(&self) -> bool {
-        !self.redo_stack.is_empty()
-    }
-
     /// Kembalikan scene ke snapshot terakhir. False bila kosong.
     pub fn undo(&mut self, scene: &mut Scene) -> bool {
         match self.snapshots.pop() {
@@ -3561,8 +3553,7 @@ impl History {
                 if self.redo_stack.len() >= 30 {
                     self.redo_stack.remove(0);
                 }
-                self.redo_stack.push(scene.clone());
-                *scene = snapshot;
+                self.redo_stack.push(std::mem::replace(scene, snapshot));
                 true
             }
             None => false,
@@ -3576,8 +3567,7 @@ impl History {
                 if self.snapshots.len() >= 30 {
                     self.snapshots.remove(0);
                 }
-                self.snapshots.push(scene.clone());
-                *scene = snapshot;
+                self.snapshots.push(std::mem::replace(scene, snapshot));
                 true
             }
             None => false,
@@ -5090,31 +5080,25 @@ i 0 1 2
     fn redo_restores_undone_state_and_clears_on_push() {
         let mut scene = Scene::new();
         let mut history = History::new();
-        assert!(!history.can_undo());
-        assert!(!history.can_redo());
+        assert!(!history.undo(&mut scene));
+        assert!(!history.redo(&mut scene));
 
         history.push(&scene);
         scene.add_cube();
         assert_eq!(scene.objects.len(), 2);
-        assert!(history.can_undo());
-        assert!(!history.can_redo());
 
         assert!(history.undo(&mut scene));
         assert_eq!(scene.objects.len(), 1);
-        assert!(!history.can_undo());
-        assert!(history.can_redo());
+        assert!(!history.undo(&mut scene));
 
         assert!(history.redo(&mut scene));
         assert_eq!(scene.objects.len(), 2);
-        assert!(history.can_undo());
-        assert!(!history.can_redo());
+        assert!(!history.redo(&mut scene));
 
         // Undo lagi lalu push perubahan baru -> redo harus kosong.
         assert!(history.undo(&mut scene));
-        assert!(history.can_redo());
         history.push(&scene);
         scene.add_cone();
-        assert!(!history.can_redo());
         assert!(!history.redo(&mut scene));
     }
 

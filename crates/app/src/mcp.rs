@@ -982,38 +982,24 @@ pub fn execute_tool(
                 Err("tidak ada yang bisa di-redo".into())
             }
         }
-        "subdivide" => {
+        "subdivide" | "remesh" => {
             let index = select_index(scene, args)?;
-            let projected = total_vertices(scene)
-                .saturating_add(scene.objects[index].mesh.vertices.len().saturating_mul(3));
-            if projected > MAX_TOTAL_VERTICES {
-                return Err("batas total vertex scene tercapai".into());
+            if name == "subdivide" {
+                let projected = total_vertices(scene)
+                    .saturating_add(scene.objects[index].mesh.vertices.len().saturating_mul(3));
+                if projected > MAX_TOTAL_VERTICES {
+                    return Err("batas total vertex scene tercapai".into());
+                }
             }
             let prev_active = scene.active;
             let snapshot = scene.clone();
             scene.active = index;
-            match scene.subdivide_active() {
-                Ok(_) => {
-                    history.push(&snapshot);
-                    Ok((scene_info(scene), McpEffect::SceneChanged))
-                }
-                Err(e) => {
-                    scene.active = prev_active;
-                    Err(e)
-                }
-            }
-        }
-        "remesh" => {
-            let index = select_index(scene, args)?;
-            let projected = total_vertices(scene)
-                .saturating_add(scene.objects[index].mesh.vertices.len().saturating_mul(3));
-            if projected > MAX_TOTAL_VERTICES {
-                return Err("batas total vertex scene tercapai".into());
-            }
-            let prev_active = scene.active;
-            let snapshot = scene.clone();
-            scene.active = index;
-            match scene.remesh_active() {
+            let res = if name == "subdivide" {
+                scene.subdivide_active()
+            } else {
+                scene.remesh_active()
+            };
+            match res {
                 Ok(_) => {
                     history.push(&snapshot);
                     Ok((scene_info(scene), McpEffect::SceneChanged))
@@ -1751,10 +1737,14 @@ fn origin_allowed(origin: &str) -> bool {
         .unwrap_or(origin);
     let authority = rest.split('/').next().unwrap_or("");
     if let Some(after_bracket) = authority.strip_prefix('[') {
-        let Some((inside, _)) = after_bracket.split_once(']') else {
+        let Some((inside, tail)) = after_bracket.split_once(']') else {
             return false;
         };
-        return inside == "::1";
+        let port_ok = tail.is_empty()
+            || tail
+                .strip_prefix(':')
+                .is_some_and(|p| p.parse::<u16>().is_ok_and(|n| n > 0));
+        return inside == "::1" && port_ok;
     }
     let host = authority.split(':').next().unwrap_or("");
     matches!(host, "localhost" | "127.0.0.1" | "::1")
@@ -2244,6 +2234,8 @@ mod tests {
         assert!(origin_allowed("http://[::1]"));
         assert!(!origin_allowed("https://evil.example"));
         assert!(!origin_allowed("http://[::2]:8765"));
+        assert!(!origin_allowed("http://[::1].evil.com"));
+        assert!(!origin_allowed("http://[::1]@evil.com"));
         assert!(!origin_allowed("http://[broken"));
     }
 

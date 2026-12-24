@@ -1548,7 +1548,7 @@ impl Gfx {
 
     fn fill_gpu_vertices(scratch: &mut Vec<GpuVertex>, obj: &taliat3d_core::Object) {
         scratch.clear();
-        scratch.reserve(obj.mesh.vertices.len().saturating_sub(scratch.capacity()));
+        scratch.reserve(obj.mesh.vertices.len());
         for (i, v) in obj.mesh.vertices.iter().enumerate() {
             // Warna cat per-vertex bila ada, selain itu warna
             // material objek; vertex termask digelapkan supaya
