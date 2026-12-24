@@ -641,9 +641,9 @@ struct ObjectBuffers {
     indices: wgpu::Buffer,
     vertex_count: u32,
     index_count: u32,
-    // Hash indices untuk mendeteksi perubahan topologi tanpa menduplikasi
-    // seluruh buffer index di RAM CPU.
-    indices_hash: u64,
+    // Salinan indices untuk memastikan jalur cepat tidak memakai index basi
+    // (mis. proyek baru dengan jumlah sama tapi topologi beda).
+    indices_copy: Vec<u32>,
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     // Hash bytes tekstur yang sedang terpasang di bind_group
@@ -679,8 +679,6 @@ struct Gfx {
     grid_uniform: wgpu::Buffer,
     grid_bind_group: wgpu::BindGroup,
     objects: Vec<ObjectBuffers>,
-    // Buffer sementara reusable untuk upload vertex GPU tanpa alokasi ulang.
-    vertex_scratch: Vec<GpuVertex>,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
@@ -877,19 +875,18 @@ fn prepare_texture(
     let image = image::load_from_memory(&encoded)
         .map_err(|e| format!("{name} bukan PNG/JPG yang terbaca: {e}"))?;
     if image.width() <= MAX_TEXTURE_EDGE && image.height() <= MAX_TEXTURE_EDGE {
-        return Ok(taliat3d_core::Texture::new(name.to_string(), encoded));
+        return Ok(taliat3d_core::Texture {
+            name: name.to_string(),
+            encoded: encoded.into(),
+        });
     }
     let small = image.thumbnail(MAX_TEXTURE_EDGE, MAX_TEXTURE_EDGE).to_rgba8();
     let (w, h) = small.dimensions();
     let png = taliat3d_core::encode_png_rgba(w, h, &small)?;
-    Ok(taliat3d_core::Texture::new(name.to_string(), png))
-}
-
-fn indices_hash(indices: &[u32]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    indices.hash(&mut hasher);
-    hasher.finish()
+    Ok(taliat3d_core::Texture {
+        name: name.to_string(),
+        encoded: png.into(),
+    })
 }
 
 /// Kunci identitas tekstur untuk cache bind group (0 = tanpa tekstur).
@@ -1509,7 +1506,6 @@ impl Gfx {
             grid_uniform,
             grid_bind_group,
             objects: Vec::new(),
-            vertex_scratch: Vec::new(),
             egui_ctx,
             egui_state,
             egui_renderer,
@@ -1546,46 +1542,25 @@ impl Gfx {
         )
     }
 
-    fn fill_gpu_vertices(scratch: &mut Vec<GpuVertex>, obj: &taliat3d_core::Object) {
-        scratch.clear();
-        scratch.reserve(obj.mesh.vertices.len());
-        for (i, v) in obj.mesh.vertices.iter().enumerate() {
-            // Warna cat per-vertex bila ada, selain itu warna
-            // material objek; vertex termask digelapkan supaya
-            // area terlindungi kelihatan di viewport.
-            let color = obj.mesh.color_at(i, obj.color);
-            let shade = 1.0 - 0.7 * obj.mesh.mask_at(i);
-            scratch.push(GpuVertex {
-                position: v.position,
-                normal: v.normal,
-                color: [color[0] * shade, color[1] * shade, color[2] * shade],
-                uv: obj.mesh.uv_at(i),
-            });
-        }
-    }
-
     fn rebuild_objects(&mut self, scene: &Scene) {
         use wgpu::util::DeviceExt;
-        // Jalur cepat sculpt/transform: jumlah objek & topologi tidak
-        // berubah, cukup tulis ulang isi buffer vertex dengan scratch reusable.
+        // Jalur cepat sculpt/transform: jumlah objek & vertex/index tidak
+        // berubah, cukup tulis ulang isi buffer vertex (tanpa alokasi baru).
         if self.objects.len() == scene.objects.len()
             && self.objects.iter().zip(&scene.objects).all(|(b, o)| {
                 b.vertex_count as usize == o.mesh.vertices.len()
-                    && b.index_count as usize == o.mesh.indices.len()
-                    && b.indices_hash == indices_hash(&o.mesh.indices)
+                    && b.indices_copy == o.mesh.indices
             })
         {
             // Tekstur berubah (pasang/hapus/undo) -> bind group saja
             // yang dibuat ulang, buffer vertex tetap jalur cepat.
-            let mut refreshed: Vec<Option<wgpu::BindGroup>> = Vec::with_capacity(scene.objects.len());
+            let mut refreshed: Vec<Option<wgpu::BindGroup>> = Vec::new();
             for (buffers, obj) in self.objects.iter().zip(&scene.objects) {
                 refreshed.push(
                     (buffers.texture_key != texture_key(&obj.texture))
                         .then(|| self.object_bind_group(&buffers.uniform, obj)),
                 );
             }
-            let queue = &self.queue;
-            let scratch = &mut self.vertex_scratch;
             for ((buffers, obj), bind_group) in
                 self.objects.iter_mut().zip(&scene.objects).zip(refreshed)
             {
@@ -1593,41 +1568,80 @@ impl Gfx {
                     buffers.bind_group = bind_group;
                     buffers.texture_key = texture_key(&obj.texture);
                 }
-                Self::fill_gpu_vertices(scratch, obj);
-                queue.write_buffer(&buffers.vertices, 0, bytemuck::cast_slice(scratch));
+                let vertices: Vec<GpuVertex> = obj
+                    .mesh
+                    .vertices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        // Warna cat per-vertex bila ada, selain itu warna
+                        // material objek; vertex termask digelapkan supaya
+                        // area terlindungi kelihatan di viewport.
+                        let color = obj.mesh.color_at(i, obj.color);
+                        let shade = 1.0 - 0.7 * obj.mesh.mask_at(i);
+                        GpuVertex {
+                            position: v.position,
+                            normal: v.normal,
+                            color: [color[0] * shade, color[1] * shade, color[2] * shade],
+                            uv: obj.mesh.uv_at(i),
+                        }
+                    })
+                    .collect();
+                self.queue
+                    .write_buffer(&buffers.vertices, 0, bytemuck::cast_slice(&vertices));
             }
             return;
         }
-        let mut new_objects = Vec::with_capacity(scene.objects.len());
-        for obj in &scene.objects {
-            Self::fill_gpu_vertices(&mut self.vertex_scratch, obj);
-            let (uniform, _) =
-                make_uniform(&self.device, &self.uniform_layout, &self.white_view, &self.sampler);
-            let bind_group = self.object_bind_group(&uniform, obj);
-            new_objects.push(ObjectBuffers {
-                vertices: self.device.create_buffer_init(
-                    &wgpu::util::BufferInitDescriptor {
-                        label: Some("mesh vertices"),
-                        contents: bytemuck::cast_slice(&self.vertex_scratch),
-                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    },
-                ),
-                indices: self.device.create_buffer_init(
-                    &wgpu::util::BufferInitDescriptor {
-                        label: Some("mesh indices"),
-                        contents: bytemuck::cast_slice(&obj.mesh.indices),
-                        usage: wgpu::BufferUsages::INDEX,
-                    },
-                ),
-                vertex_count: obj.mesh.vertices.len() as u32,
-                index_count: obj.mesh.indices.len() as u32,
-                indices_hash: indices_hash(&obj.mesh.indices),
-                uniform,
-                bind_group,
-                texture_key: texture_key(&obj.texture),
-            });
-        }
-        self.objects = new_objects;
+        self.objects = scene
+            .objects
+            .iter()
+            .map(|obj| {
+                let vertices: Vec<GpuVertex> = obj
+                    .mesh
+                    .vertices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        // Warna cat per-vertex bila ada, selain itu warna
+                        // material objek; vertex termask digelapkan supaya
+                        // area terlindungi kelihatan di viewport.
+                        let color = obj.mesh.color_at(i, obj.color);
+                        let shade = 1.0 - 0.7 * obj.mesh.mask_at(i);
+                        GpuVertex {
+                            position: v.position,
+                            normal: v.normal,
+                            color: [color[0] * shade, color[1] * shade, color[2] * shade],
+                            uv: obj.mesh.uv_at(i),
+                        }
+                    })
+                    .collect();
+                let (uniform, _) =
+                    make_uniform(&self.device, &self.uniform_layout, &self.white_view, &self.sampler);
+                let bind_group = self.object_bind_group(&uniform, obj);
+                ObjectBuffers {
+                    vertices: self.device.create_buffer_init(
+                        &wgpu::util::BufferInitDescriptor {
+                            label: Some("mesh vertices"),
+                            contents: bytemuck::cast_slice(&vertices),
+                            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        },
+                    ),
+                    indices: self.device.create_buffer_init(
+                        &wgpu::util::BufferInitDescriptor {
+                            label: Some("mesh indices"),
+                            contents: bytemuck::cast_slice(&obj.mesh.indices),
+                            usage: wgpu::BufferUsages::INDEX,
+                        },
+                    ),
+                    vertex_count: obj.mesh.vertices.len() as u32,
+                    index_count: obj.mesh.indices.len() as u32,
+                    indices_copy: obj.mesh.indices.clone(),
+                    uniform,
+                    bind_group,
+                    texture_key: texture_key(&obj.texture),
+                }
+            })
+            .collect();
     }
 }
 
@@ -3342,8 +3356,8 @@ match mode {
 /// spacing antar tombol, dan separator (landscape saja).
 #[cfg(test)]
 fn header_tools_estimated_width(compact: bool) -> f32 {
-    const LABELS: [&str; 9] = [
-        "Geser", "Putar", "Skala", "Depan", "Sisi", "Atas", "Persp", "Undo", "Redo",
+    const LABELS: [&str; 8] = [
+        "Geser", "Putar", "Skala", "Depan", "Sisi", "Atas", "Persp", "Undo",
     ];
     let text: f32 = LABELS.iter().map(|l| l.len() as f32 * 7.5).sum();
     let (padding, spacing, separators) = if compact {
@@ -3404,14 +3418,6 @@ fn header_tools(
             *status = "Undo.".into();
         } else {
             *status = "Tidak ada yang bisa di-undo.".into();
-        }
-    }
-    if ui.button("Redo").clicked() {
-        if history.redo(scene) {
-            *changed = true;
-            *status = "Redo.".into();
-        } else {
-            *status = "Tidak ada yang bisa di-redo.".into();
         }
     }
 }
