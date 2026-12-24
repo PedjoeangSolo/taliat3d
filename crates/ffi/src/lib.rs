@@ -132,6 +132,7 @@ impl Engine {
     ) -> bool {
         if self.scene.active >= self.scene.objects.len()
             || position.iter().chain(&rotation_deg).chain(&scale).any(|v| !v.is_finite())
+            || scale.iter().any(|s| *s <= 0.0)
         {
             return false;
         }
@@ -189,8 +190,12 @@ impl Engine {
     }
 
     pub fn duplicate_active(&mut self) -> bool {
-        self.history.push(&self.scene);
+        if self.scene.objects.is_empty() {
+            return false;
+        }
+        let snapshot = self.scene.clone();
         if self.scene.duplicate_active() {
+            self.history.push(&snapshot);
             self.dirty = true;
             true
         } else {
@@ -235,16 +240,20 @@ impl Engine {
             "clay" => taliat3d_core::Brush::Clay,
             _ => return false,
         };
+        let Some(obj) = self.scene.objects.get(self.scene.active) else {
+            return false;
+        };
         let (origin, dir) = self.camera.screen_ray(x, y, width, height);
-        let obj = &self.scene.objects[self.scene.active];
         let (local_origin, local_dir) = taliat3d_core::inverse_transform_ray(obj, origin, dir);
         let Some((_, hit)) = taliat3d_core::raycast(&obj.mesh, local_origin, local_dir) else {
             return false;
         };
+        let avg_scale = ((obj.scale[0].abs() + obj.scale[1].abs() + obj.scale[2].abs()) / 3.0)
+            .max(1e-6);
         if begin_stroke {
             self.history.push(&self.scene);
         }
-        let r = radius.clamp(0.05, 2.5);
+        let r = radius.clamp(0.05, 2.5) / avg_scale;
         let s = strength.clamp(-1.0, 1.0);
         let mesh = &mut self.scene.active_mut().mesh;
         if symmetry_x {
@@ -737,6 +746,8 @@ mod tests {
         assert!(!e.set_active(99));
         assert!(e.set_transform_active([1.0, 2.0, 3.0], [0.0, 90.0, 0.0], [2.0; 3]));
         assert!(!e.set_transform_active([f32::NAN, 0.0, 0.0], [0.0; 3], [1.0; 3]));
+        assert!(!e.set_transform_active([0.0; 3], [0.0; 3], [0.0, 1.0, 1.0]));
+        assert!(!e.set_transform_active([0.0; 3], [0.0; 3], [-1.0, 1.0, 1.0]));
         assert!(e.set_color_active([2.0, -1.0, 0.5])); // di-clamp, bukan error
         let obj = e.export_obj();
         assert!(obj.contains("\nv ") || obj.starts_with("v ") || obj.contains("o "));
