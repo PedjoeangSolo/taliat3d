@@ -11,26 +11,37 @@
 //!
 //! Keamanan: server default mati, hanya jalan saat toggle UI menyala,
 //! semua request wajib token Bearer yang dibuat aplikasi (401 bila
-//! salah), Origin browser non-lokal ditolak (anti DNS-rebinding),
-//! ukuran request + jumlah koneksi dibatasi, timeout baca wajar.
-//! Token tidak pernah ditulis ke log.
+//! salah), Host hanya IP literal/localhost/*.ts.net dan Origin browser
+//! non-lokal ditolak (anti DNS-rebinding), batch + antrean perintah +
+//! ukuran request + jumlah koneksi dibatasi, percobaan token salah
+//! dibatasi lajunya per alamat IP, timeout baca wajar. Token tidak
+//! pernah ditulis ke log. Transportnya HTTP polos (tidak terenkripsi):
+//! hanya layak di Tailscale / Wi-Fi tepercaya.
 //!
 //! Threading: thread server hanya menerima request dan mengantrekan
 //! perintah tool ke thread UI/render lewat channel; scene hanya
 //! disentuh di thread UI (lihat App::drain_mcp), hasil dikembalikan
 //! lewat channel balasan dengan timeout.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, RwLock};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use taliat3d_core::{Brush, History, Scene, Vec3};
 
 pub const MCP_PORT: u16 = 8765;
+/// Kapasitas antrean perintah tool ke thread UI (channel terbatas).
+pub const MCP_COMMAND_QUEUE: usize = 32;
+const MAX_BATCH_ITEMS: usize = 32;
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
 const MAX_CONNECTIONS: usize = 8;
+/// Kegagalan token beruntun per IP sebelum alamat itu dikunci sementara.
+const MAX_AUTH_FAILURES: u32 = 5;
+const AUTH_LOCKOUT: Duration = Duration::from_secs(60);
+const MAX_TRACKED_IPS: usize = 256;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_OBJECTS: usize = 256;
@@ -980,7 +991,7 @@ fn rpc_error(id: Json, code: i64, message: &str) -> Json {
 }
 
 /// Tangani satu pesan JSON-RPC. None = notifikasi (tanpa balasan).
-fn handle_rpc(msg: &Json, cmd_tx: &mpsc::Sender<McpCommand>) -> Option<Json> {
+fn handle_rpc(msg: &Json, cmd_tx: &mpsc::SyncSender<McpCommand>) -> Option<Json> {
     if !msg.is_obj() {
         return Some(rpc_error(Json::Null, -32600, "Invalid Request: bukan objek"));
     }
@@ -1070,8 +1081,18 @@ fn handle_rpc(msg: &Json, cmd_tx: &mpsc::Sender<McpCommand>) -> Option<Json> {
                 args,
                 reply: reply_tx,
             };
-            if cmd_tx.send(command).is_err() {
-                return Some(rpc_error(id, -32603, "Internal error: aplikasi berhenti"));
+            match cmd_tx.try_send(command) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(_)) => {
+                    return Some(rpc_error(
+                        id,
+                        -32002,
+                        "Server error: antrean perintah MCP penuh, coba lagi sebentar",
+                    ));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    return Some(rpc_error(id, -32603, "Internal error: aplikasi berhenti"));
+                }
             }
             match reply_rx.recv_timeout(TOOL_TIMEOUT) {
                 Ok(Ok(result)) => Some(rpc_result(
@@ -1118,7 +1139,7 @@ fn handle_rpc(msg: &Json, cmd_tx: &mpsc::Sender<McpCommand>) -> Option<Json> {
 
 /// Tangani body HTTP: satu pesan atau batch. None = semua notifikasi
 /// (HTTP 202). Err = body bukan JSON (parse error -32700).
-fn handle_body(body: &str, cmd_tx: &mpsc::Sender<McpCommand>) -> Option<Json> {
+fn handle_body(body: &str, cmd_tx: &mpsc::SyncSender<McpCommand>) -> Option<Json> {
     let parsed = match parse_json(body) {
         Ok(v) => v,
         Err(e) => {
@@ -1133,6 +1154,18 @@ fn handle_body(body: &str, cmd_tx: &mpsc::Sender<McpCommand>) -> Option<Json> {
         Json::Arr(items) => {
             if items.is_empty() {
                 return Some(rpc_error(Json::Null, -32600, "Invalid Request: batch kosong"));
+            }
+            if items.len() > MAX_BATCH_ITEMS {
+                // Ditolak utuh sebelum item mana pun dieksekusi: scene
+                // tidak berubah dan tidak ada undo kosong.
+                return Some(rpc_error(
+                    Json::Null,
+                    -32600,
+                    &format!(
+                        "Invalid Request: batch {} item melebihi batas {MAX_BATCH_ITEMS}",
+                        items.len()
+                    ),
+                ));
             }
             let responses: Vec<Json> = items
                 .iter()
@@ -1161,7 +1194,7 @@ impl McpServer {
     /// masuk; token yang menjaga). Err bila port dipakai.
     pub fn start(
         token: Arc<RwLock<String>>,
-        cmd_tx: mpsc::Sender<McpCommand>,
+        cmd_tx: mpsc::SyncSender<McpCommand>,
     ) -> Result<Self, String> {
         Self::start_on(MCP_PORT, token, cmd_tx)
     }
@@ -1169,7 +1202,7 @@ impl McpServer {
     fn start_on(
         port: u16,
         token: Arc<RwLock<String>>,
-        cmd_tx: mpsc::Sender<McpCommand>,
+        cmd_tx: mpsc::SyncSender<McpCommand>,
     ) -> Result<Self, String> {
         let listener = TcpListener::bind(("0.0.0.0", port))
             .map_err(|e| format!("port {port} tidak bisa dibuka: {e}"))?;
@@ -1179,12 +1212,13 @@ impl McpServer {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let connections = Arc::new(AtomicUsize::new(0));
+        let auth_limiter = Arc::new(AuthLimiter::default());
         let handle = std::thread::Builder::new()
             .name("taliat3d-mcp".into())
             .spawn(move || {
                 while !worker_stop.load(Ordering::Relaxed) {
                     match listener.accept() {
-                        Ok((stream, _addr)) => {
+                        Ok((stream, addr)) => {
                             if connections.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
                                 let mut stream = stream;
                                 let _ = respond(&mut stream, 503, "Service Unavailable", None);
@@ -1193,11 +1227,12 @@ impl McpServer {
                             connections.fetch_add(1, Ordering::Relaxed);
                             let conn_token = token.clone();
                             let conn_tx = cmd_tx.clone();
+                            let conn_limiter = auth_limiter.clone();
                             let conn_count = connections.clone();
                             let spawned = std::thread::Builder::new()
                                 .name("taliat3d-mcp-conn".into())
                                 .spawn(move || {
-                                    handle_connection(stream, &conn_token, &conn_tx);
+                                    handle_connection(stream, addr, &conn_token, &conn_tx, &conn_limiter);
                                     conn_count.fetch_sub(1, Ordering::Relaxed);
                                 });
                             if spawned.is_err() {
@@ -1254,6 +1289,8 @@ fn respond(
             "Allow: POST\r\n"
         } else if status == 401 {
             "WWW-Authenticate: Bearer\r\n"
+        } else if status == 429 {
+            "Retry-After: 60\r\n"
         } else {
             ""
         }
@@ -1275,10 +1312,140 @@ fn token_matches(provided: &str, expected: &str) -> bool {
     diff == 0
 }
 
+/// Batas laju percobaan token salah per alamat IP sumber. Sesudah
+/// MAX_AUTH_FAILURES kegagalan beruntun alamat dikunci AUTH_LOCKOUT;
+/// token benar sebelum kunci tercapai mereset hitungan. Token tidak
+/// pernah disimpan/dilog di sini, hanya alamat + jumlah percobaan.
+#[derive(Default)]
+struct AuthLimiter {
+    state: Mutex<HashMap<IpAddr, AuthState>>,
+}
+
+struct AuthState {
+    failures: u32,
+    locked_until: Option<Instant>,
+    last_seen: Instant,
+}
+
+impl AuthLimiter {
+    /// Sisa kunci bila alamat sedang dikunci.
+    fn locked_for(&self, ip: IpAddr) -> Option<Duration> {
+        let now = Instant::now();
+        let mut map = self.state.lock().ok()?;
+        let entry = map.get_mut(&ip)?;
+        match entry.locked_until {
+            Some(until) if until > now => Some(until - now),
+            Some(_) => {
+                // Kunci lewat: mulai bersih.
+                entry.failures = 0;
+                entry.locked_until = None;
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Catat satu kegagalan; true bila kegagalan ini memicu kunci.
+    fn record_failure(&self, ip: IpAddr) -> (u32, bool) {
+        let now = Instant::now();
+        let Ok(mut map) = self.state.lock() else {
+            return (0, false);
+        };
+        if map.len() >= MAX_TRACKED_IPS && !map.contains_key(&ip) {
+            // Buang entri lama yang tidak terkunci supaya peta tidak
+            // tumbuh tanpa batas oleh IP sumber yang berganti-ganti.
+            map.retain(|_, st| {
+                st.locked_until.is_some_and(|u| u > now)
+                    || now.duration_since(st.last_seen) < AUTH_LOCKOUT
+            });
+            if map.len() >= MAX_TRACKED_IPS {
+                map.retain(|_, st| st.locked_until.is_some_and(|u| u > now));
+            }
+        }
+        let entry = map.entry(ip).or_insert(AuthState {
+            failures: 0,
+            locked_until: None,
+            last_seen: now,
+        });
+        entry.failures += 1;
+        entry.last_seen = now;
+        let locked = entry.failures >= MAX_AUTH_FAILURES;
+        if locked {
+            entry.locked_until = Some(now + AUTH_LOCKOUT);
+        }
+        (entry.failures, locked)
+    }
+
+    fn record_success(&self, ip: IpAddr) {
+        if let Ok(mut map) = self.state.lock() {
+            map.remove(&ip);
+        }
+    }
+}
+
+/// Host yang diterima: IP literal (v4/v6, port opsional), localhost,
+/// atau nama Tailscale *.ts.net. Nama domain lain = ciri DNS-rebinding
+/// (situs jahat mengarahkan domainnya ke IP HP ini), ditolak 403.
+fn host_allowed(host_header: &str) -> bool {
+    let host = host_header.trim();
+    if host.is_empty() || host.len() > 260 || host.contains(char::is_whitespace) {
+        return false;
+    }
+    // Bentuk [v6] atau [v6]:port.
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((inside, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        let port_ok = tail.is_empty()
+            || tail
+                .strip_prefix(':')
+                .is_some_and(|p| p.parse::<u16>().is_ok_and(|n| n > 0));
+        return port_ok && inside.parse::<Ipv6Addr>().is_ok();
+    }
+    // IPv6 literal tanpa kurung (curl selalu mengurung, tapi terima).
+    if host.parse::<Ipv6Addr>().is_ok() {
+        return true;
+    }
+    // Pisahkan port opsional di ujung.
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) => {
+            if !port.parse::<u16>().is_ok_and(|n| n > 0) {
+                return false;
+            }
+            name
+        }
+        None => host,
+    };
+    if name.parse::<Ipv4Addr>().is_ok() {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    let lower = lower.strip_suffix('.').unwrap_or(&lower);
+    if lower == "localhost" {
+        return true;
+    }
+    // *.ts.net dengan label DNS yang sah di depannya.
+    let Some(prefix) = lower.strip_suffix(".ts.net") else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
 fn handle_connection(
     mut stream: TcpStream,
+    peer: SocketAddr,
     token: &Arc<RwLock<String>>,
-    cmd_tx: &mpsc::Sender<McpCommand>,
+    cmd_tx: &mpsc::SyncSender<McpCommand>,
+    auth_limiter: &AuthLimiter,
 ) {
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
@@ -1308,6 +1475,7 @@ fn handle_connection(
     let mut content_length: Option<usize> = None;
     let mut authorization: Option<String> = None;
     let mut origin: Option<String> = None;
+    let mut hosts: Vec<String> = Vec::new();
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             let value = value.trim().to_string();
@@ -1316,9 +1484,22 @@ fn handle_connection(
                 "authorization" => authorization = Some(value),
                 "x-mcp-token" => authorization = Some(format!("Bearer {value}")),
                 "origin" => origin = Some(value),
+                "host" => hosts.push(value),
                 _ => {}
             }
         }
+    }
+    // Anti DNS-rebinding lapis pertama: Host wajib IP literal,
+    // localhost, atau *.ts.net (klien curl/MCP memakai IP Tailscale
+    // atau nama ts.net, jadi tetap jalan). Host hilang/ganda/jahat
+    // ditolak sebelum token diperiksa.
+    if hosts.len() != 1 || !host_allowed(&hosts[0]) {
+        crate::log(&format!(
+            "MCP: request dari {} ditolak, Host tidak diizinkan",
+            peer.ip()
+        ));
+        let _ = respond(&mut stream, 403, "Forbidden", None);
+        return;
     }
     if path != "/mcp" {
         let _ = respond(
@@ -1353,8 +1534,37 @@ fn handle_connection(
         .as_deref()
         .and_then(|a| a.strip_prefix("Bearer "))
         .unwrap_or("");
+    // Alamat yang sedang dikunci karena token salah beruntun ditolak
+    // 429 bahkan bila tokennya sekarang benar, sampai kunci lewat.
+    if auth_limiter.locked_for(peer.ip()).is_some() {
+        crate::log(&format!(
+            "MCP: request dari {} ditolak, alamat terkunci sementara",
+            peer.ip()
+        ));
+        let _ = respond(
+            &mut stream,
+            429,
+            "Too Many Requests",
+            Some(
+                &rpc_error(
+                    Json::Null,
+                    -32003,
+                    "terlalu banyak percobaan token salah, coba lagi nanti",
+                )
+                .to_string_compact(),
+            ),
+        );
+        return;
+    }
     let expected = token.read().map(|t| t.clone()).unwrap_or_default();
     if expected.is_empty() || !token_matches(provided, &expected) {
+        let (failures, locked) = auth_limiter.record_failure(peer.ip());
+        // Hanya alamat + jumlah percobaan yang dilog, tidak tokennya.
+        crate::log(&format!(
+            "MCP: token salah dari {} (percobaan beruntun ke-{failures}{})",
+            peer.ip(),
+            if locked { ", alamat dikunci sementara" } else { "" }
+        ));
         let _ = respond(
             &mut stream,
             401,
@@ -1366,6 +1576,7 @@ fn handle_connection(
         );
         return;
     }
+    auth_limiter.record_success(peer.ip());
     let Some(length) = content_length else {
         let _ = respond(&mut stream, 411, "Length Required", None);
         return;
@@ -1456,11 +1667,11 @@ mod tests {
     fn fake_ui(
         scene: Scene,
     ) -> (
-        mpsc::Sender<McpCommand>,
+        mpsc::SyncSender<McpCommand>,
         Arc<Mutex<(Scene, History)>>,
         std::thread::JoinHandle<()>,
     ) {
-        let (tx, rx) = mpsc::channel::<McpCommand>();
+        let (tx, rx) = mpsc::sync_channel::<McpCommand>(MCP_COMMAND_QUEUE);
         let state = Arc::new(Mutex::new((scene, History::new())));
         let worker_state = state.clone();
         let handle = std::thread::spawn(move || {
@@ -1476,7 +1687,7 @@ mod tests {
         (tx, state, handle)
     }
 
-    fn rpc(tx: &mpsc::Sender<McpCommand>, body: &str) -> Json {
+    fn rpc(tx: &mpsc::SyncSender<McpCommand>, body: &str) -> Json {
         handle_body(body, tx).expect("respons JSON-RPC")
     }
 
@@ -1686,6 +1897,16 @@ mod tests {
     }
 
     fn http_post(port: u16, token: Option<&str>, body: &str) -> (u16, String) {
+        http_post_headers(port, token, body, "127.0.0.1", "")
+    }
+
+    fn http_post_headers(
+        port: u16,
+        token: Option<&str>,
+        body: &str,
+        host: &str,
+        extra_headers: &str,
+    ) -> (u16, String) {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
@@ -1694,7 +1915,7 @@ mod tests {
             .map(|t| format!("Authorization: Bearer {t}\r\n"))
             .unwrap_or_default();
         let request = format!(
-            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n{auth}{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         stream.write_all(request.as_bytes()).unwrap();
@@ -1741,6 +1962,134 @@ mod tests {
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
         );
         assert_eq!(status, 202);
+        server.stop();
+    }
+
+    #[test]
+    fn host_allowlist_only_ip_localhost_and_tailscale() {
+        for good in [
+            "127.0.0.1",
+            "127.0.0.1:8765",
+            "100.101.102.103:8765",
+            "192.168.1.5:8765",
+            "[::1]",
+            "[::1]:8765",
+            "[fd7a:115c:a1e0::1]:8765",
+            "localhost",
+            "localhost:8765",
+            "pova7.tail1234.ts.net",
+            "pova7.tail1234.ts.net:8765",
+        ] {
+            assert!(host_allowed(good), "Host {good} harus diterima");
+        }
+        for bad in [
+            "",
+            "evil.example.com",
+            "evil.example.com:8765",
+            "ts.net",
+            "evilts.net",
+            "pova7.ts.net.evil.example.com",
+            "-jahat.ts.net",
+            "jahat-.ts.net",
+            "999.1.1.1",
+            "127.0.0.1:0",
+            "127.0.0.1:bukanport",
+            "127.0.0.1:99999",
+            "[::1",
+            "local host",
+        ] {
+            assert!(!host_allowed(bad), "Host {bad} harus ditolak");
+        }
+    }
+
+    #[test]
+    fn http_rejects_evil_host_and_origin_but_accepts_tailscale_host() {
+        let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let token = Arc::new(RwLock::new("token-tes-rahasia".to_string()));
+        let (tx, _state, _ui) = fake_ui(Scene::new());
+        let server = McpServer::start_on(port, token, tx).unwrap();
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#;
+        // Host domain jahat: 403 walau token benar (DNS-rebinding).
+        let (status, _) = http_post_headers(
+            port,
+            Some("token-tes-rahasia"),
+            init,
+            "evil.example.com:8765",
+            "",
+        );
+        assert_eq!(status, 403, "Host jahat harus 403");
+        // Origin browser non-lokal: 403 walau Host + token benar.
+        let (status, _) = http_post_headers(
+            port,
+            Some("token-tes-rahasia"),
+            init,
+            "127.0.0.1",
+            "Origin: https://evil.example.com\r\n",
+        );
+        assert_eq!(status, 403, "Origin jahat harus 403");
+        // Host nama Tailscale + IP Tailscale: jalan seperti klien biasa.
+        let (status, _) = http_post_headers(
+            port,
+            Some("token-tes-rahasia"),
+            init,
+            "pova7.tail1234.ts.net:8765",
+            "",
+        );
+        assert_eq!(status, 200, "Host *.ts.net harus diterima");
+        let (status, _) = http_post_headers(
+            port,
+            Some("token-tes-rahasia"),
+            init,
+            "100.101.102.103:8765",
+            "",
+        );
+        assert_eq!(status, 200, "Host IP Tailscale harus diterima");
+        server.stop();
+    }
+
+    #[test]
+    fn oversized_batch_rejected_without_changing_scene() {
+        let (tx, state, _ui) = fake_ui(Scene::new());
+        let before = state.lock().unwrap().0.objects.len();
+        let item = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add_primitive","arguments":{"type":"cube"}}}"#;
+        let batch = format!("[{}]", vec![item; MAX_BATCH_ITEMS + 1].join(","));
+        let response = rpc(&tx, &batch);
+        assert_eq!(
+            response.get("error").unwrap().get("code").unwrap().as_f64(),
+            Some(-32600.0),
+            "batch melebihi cap harus error JSON-RPC: {response:?}"
+        );
+        assert_eq!(
+            state.lock().unwrap().0.objects.len(),
+            before,
+            "scene tidak boleh berubah oleh batch yang ditolak"
+        );
+        // Batch tepat di batas tetap jalan.
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let batch = format!("[{}]", vec![ping; MAX_BATCH_ITEMS].join(","));
+        let response = rpc(&tx, &batch);
+        assert_eq!(response.as_arr().unwrap().len(), MAX_BATCH_ITEMS);
+    }
+
+    #[test]
+    fn repeated_wrong_token_is_rate_limited_per_ip() {
+        let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let token = Arc::new(RwLock::new("token-tes-rahasia".to_string()));
+        let (tx, _state, _ui) = fake_ui(Scene::new());
+        let server = McpServer::start_on(port, token, tx).unwrap();
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#;
+        for i in 0..MAX_AUTH_FAILURES {
+            let (status, _) = http_post(port, Some("salah"), init);
+            assert_eq!(status, 401, "percobaan salah ke-{} harus 401", i + 1);
+        }
+        // Sesudah batas: 429, bahkan dengan token yang benar.
+        let (status, body) = http_post(port, Some("token-tes-rahasia"), init);
+        assert_eq!(status, 429, "alamat terkunci harus 429: {body}");
+        assert!(body.contains("Retry-After"), "{body}");
         server.stop();
     }
 
