@@ -16,7 +16,8 @@ mkdir -p "$OUT"
 fail=0
 # Emulator bisa mati/offline di tengah (run #111 dua attempt): tanpa
 # batas, adb menunggu device selamanya dan job menggantung berjam-jam.
-adb() { timeout 30 command adb "$@"; }
+ADB_BIN="$(command -v adb)"
+adb() { timeout 30 "$ADB_BIN" "$@"; }
 
 # Dimensi PNG screenshot ("LEBAR TINGGI") dari header IHDR; kosong
 # bila file tidak ada/rusak. Dipakai memverifikasi rotasi beneran
