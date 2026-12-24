@@ -203,12 +203,9 @@ impl Engine {
             return false;
         }
         self.history.push(&self.scene);
-        if self.scene.delete_active() {
-            self.dirty = true;
-            true
-        } else {
-            false
-        }
+        self.scene.delete_active();
+        self.dirty = true;
+        true
     }
 
     /// Satu titik sapuan sculpt di koordinat layar `(x, y)` pada objek aktif.
